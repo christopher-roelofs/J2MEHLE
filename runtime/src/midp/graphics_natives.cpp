@@ -3595,4 +3595,47 @@ void register_graphics_natives(VM& vm, const JarFile& jar) {
             }
             SDL_UnlockSurface(src);
         });
+
+    // ── GC root source ───────────────────────────────────────────────────────
+    // Walk every ObjRef-keyed map this module owns. The keys themselves are
+    // roots (the native side still uses them through these maps even if no
+    // Java code currently references them). Values that are also ObjRefs
+    // — Sprite source images, command labels, timer task refs, etc. —
+    // get marked too so the dependency graph stays intact.
+    //
+    // Captures are references to file-scope and function-local statics
+    // declared above; both have program lifetime, so the lambda outlives
+    // this function safely.
+    vm.heap().register_root_source(
+        [&g_timers, &g_sprites, &g_tiled, &g_lms, &g_dg_wrap]
+        (const Heap::MarkFn& mark) {
+            // File-scope maps: command tables, image/font/graphics state.
+            for (auto& kv : g_command_listeners) { mark(kv.first); mark(kv.second); }
+            for (auto& kv : g_commands)          { mark(kv.first);
+                for (ObjRef r : kv.second) mark(r); }
+            for (auto& kv : g_command_info)      { mark(kv.first); mark(kv.second.label); }
+            for (auto& kv : g_images)            { mark(kv.first); }
+            for (auto& kv : g_colors)            { mark(kv.first); }
+            for (auto& kv : g_gfx_surf)          { mark(kv.first); }
+            for (auto& kv : g_clips)             { mark(kv.first); }
+            for (auto& kv : g_translate)         { mark(kv.first); }
+            for (auto& kv : g_thread_runnable)   { mark(kv.first); mark(kv.second); }
+            for (auto& kv : g_font_size)         { mark(kv.first); }
+            for (auto& kv : g_font_style)        { mark(kv.first); }
+            for (auto& kv : g_font_face)         { mark(kv.first); }
+            for (auto& kv : g_gfx_font)          { mark(kv.first); mark(kv.second); }
+
+            // Function-scope (statics inside register_graphics_natives) maps.
+            for (auto& kv : g_timers) {
+                mark(kv.first);
+                if (kv.second) mark(kv.second->task_ref);
+            }
+            for (auto& kv : g_sprites) { mark(kv.first); }
+            for (auto& kv : g_tiled)   { mark(kv.first); }
+            for (auto& kv : g_lms) {
+                mark(kv.first);
+                for (ObjRef r : kv.second.layers) mark(r);
+            }
+            for (auto& kv : g_dg_wrap) { mark(kv.first); mark(kv.second); }
+        });
 }

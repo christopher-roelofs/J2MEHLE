@@ -3,6 +3,7 @@
 #include "value.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 // ─── Heap ────────────────────────────────────────────────────────────────────
@@ -11,13 +12,14 @@
 // ObjRef is an index into m_table (1-based; 0 = null).
 // Each entry is either a live HeapObject* or nullptr (freed/never used).
 //
-// Allocation strategy: bump allocator within 4 MB pages; GC is mark-sweep.
-// For CLDC 1.1 the spec only guarantees 256 KB–2 MB of heap, so simplicity
-// beats throughput here.
+// Allocation: per-object malloc/free. Reclamation via mark-sweep GC.
+// GC is auto-triggered when m_used crosses m_gc_threshold; the threshold
+// scales up after each cycle to avoid thrashing on workloads that keep
+// most of the heap live.
 
 class Heap {
 public:
-    explicit Heap(size_t max_bytes = 4 * 1024 * 1024);
+    explicit Heap(size_t initial_threshold = 8 * 1024 * 1024);
     ~Heap();
 
     // ── Allocation ───────────────────────────────────────────────────────────
@@ -58,20 +60,50 @@ public:
     bool valid(ObjRef ref)   const { return ref != NULL_REF && ref < m_table.size(); }
 
     // ── GC ───────────────────────────────────────────────────────────────────
-    // Mark a set of root references, then sweep dead objects.
-    // Roots are passed in by the caller (interpreter frames, static fields).
+    // Conservative mark-sweep. Roots are gathered by registered RootCollector
+    // callbacks — the VM registers one for frames + statics + string pool;
+    // each native module with an ObjRef-keyed map registers one for its keys.
+
+    using MarkFn       = std::function<void(ObjRef)>;
+    using RootCollector = std::function<void(const MarkFn&)>;
+
+    void register_root_source(RootCollector c) {
+        m_root_sources.push_back(std::move(c));
+    }
+
+    // Run a GC cycle using all registered root sources.
+    void gc();
+
+    // Explicit-roots overload for tests / one-off callers.
     void gc(const std::vector<ObjRef>& roots);
 
-    size_t used_bytes()  const { return m_used; }
-    size_t total_bytes() const { return m_max; }
+    // Auto-trigger hook called from the alloc fast path.
+    void maybe_gc() {
+        if (m_used > m_gc_threshold) { gc(); return; }
+        if (m_force_every && ++m_alloc_counter >= m_force_every) {
+            m_alloc_counter = 0;
+            gc();
+        }
+    }
+
+    // Force a GC every N allocations regardless of pressure. For testing
+    // root coverage on workloads whose Java heap is small enough that
+    // pressure-based collection never fires.
+    void force_gc_every(uint32_t n) { m_force_every = n; m_alloc_counter = 0; }
+
+    size_t used_bytes()      const { return m_used; }
+    size_t gc_threshold()    const { return m_gc_threshold; }
+    void   set_gc_threshold(size_t bytes) { m_gc_threshold = bytes; }
+    void   disable_gc()      { m_gc_disabled = true; }
 
 private:
     // Out-of-range deref: throws. Non-inlined so the hot path stays small.
     HeapObject* deref_slow(ObjRef ref);
     const HeapObject* deref_slow(ObjRef ref) const;
 
-    // Internal allocation from raw storage
+    // Internal allocation
     HeapObject* raw_alloc(size_t bytes);
+    static size_t object_size(const HeapObject* obj);
 
     // GC phases
     void mark(ObjRef ref);
@@ -83,8 +115,12 @@ private:
     std::vector<HeapObject*> m_table;    // index 0 is unused (null slot)
     std::vector<uint32_t>    m_freelist; // recycled table indices
 
-    // Raw storage: one big malloc'd slab
-    uint8_t* m_storage  = nullptr;
-    size_t   m_used     = 0;
-    size_t   m_max      = 0;
+    size_t   m_used           = 0;
+    size_t   m_gc_threshold;
+    uint32_t m_force_every    = 0;  // 0 = disabled; otherwise GC every N allocs
+    uint32_t m_alloc_counter  = 0;
+    bool     m_gc_disabled    = false;
+    bool     m_gc_in_progress = false;
+
+    std::vector<RootCollector> m_root_sources;
 };

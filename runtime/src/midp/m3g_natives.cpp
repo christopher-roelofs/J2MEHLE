@@ -1558,4 +1558,13 @@ void register_m3g_natives(VM& vm, const JarFile& jar) {
         "(IFFLjavax/microedition/m3g/Camera;Ljavax/microedition/m3g/RayIntersection;)Z",
         "Group.pick — 2D picking not implemented; no hit",
         [](VM&, Frame& f, std::span<Slot>) { f.push_int(0); });
+
+    // ── GC root source ───────────────────────────────────────────────────────
+    // Java refs holding M3G handles are roots from the native side's view —
+    // freeing them would orphan the C++ M3G handle without the Java side
+    // ever realising. Values are opaque uintptr_t / M3GMatrix, not ObjRefs.
+    vm.heap().register_root_source([&g_transforms](const Heap::MarkFn& mark) {
+        for (auto& kv : g_m3g_handles) mark(kv.first);
+        for (auto& kv : g_transforms)  mark(kv.first);
+    });
 }

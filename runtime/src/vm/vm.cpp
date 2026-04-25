@@ -14,6 +14,7 @@ VM::VM(const std::string& jar_path)
     m_string_class = m_loader.find_or_stub("java/lang/String");
     if (m_string_class->instance_slot_count < 2)
         m_string_class->instance_slot_count = 2;
+    register_default_roots();
 }
 
 VM::VM(const std::string& jar_path, const std::string& bios_jar_path)
@@ -28,6 +29,38 @@ VM::VM(const std::string& jar_path, const std::string& bios_jar_path)
     m_string_class = m_loader.find_or_stub("java/lang/String");
     if (m_string_class->instance_slot_count < 2)
         m_string_class->instance_slot_count = 2;
+    register_default_roots();
+}
+
+// Register the always-on root sources: every running thread's frames,
+// every loaded class's static fields, and the string intern pool. Native
+// modules (graphics_natives, lcdui_natives, m3g_natives, natives) register
+// their own ObjRef-keyed-map sources from their register_*() entry points.
+void VM::register_default_roots() {
+    m_heap.register_root_source([this](const Heap::MarkFn& mark) {
+        // 1. Threads: java.lang.Thread refs + every frame's locals + operand
+        //    stack. Conservative scan — every Slot is treated as a potential
+        //    ObjRef, the Heap::mark filter sorts wheat from chaff.
+        scheduler.for_each_thread([&](JavaThread* t) {
+            if (t->java_ref != NULL_REF) mark(t->java_ref);
+            if (t->wait_on != NULL_REF)  mark(t->wait_on);
+            for (Frame& f : t->frames) {
+                for (const Slot& s : f.locals) mark(static_cast<ObjRef>(s.raw));
+                for (uint32_t i = 0; i < f.sp; ++i)
+                    mark(static_cast<ObjRef>(f.stack[i].raw));
+            }
+        });
+
+        // 2. Static fields of every loaded class.
+        for (ClassDef* k : m_loader.all_classes()) {
+            for (const Slot& s : k->static_values)
+                mark(static_cast<ObjRef>(s.raw));
+        }
+
+        // 3. String intern pool. Every interned literal is reachable by the
+        //    VM regardless of whether bytecode currently holds a reference.
+        for (auto& kv : m_string_pool) mark(kv.second);
+    });
 }
 
 // ─── Class initialization ─────────────────────────────────────────────────────

@@ -3990,7 +3990,14 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
 
     auto ensure_mixer = []() {
         if (g_mixer_inited) return;
-        int init_flags = Mix_Init(MIX_INIT_MID);
+        // Request every codec we know how to feed. Mix_Init returns the
+        // subset that actually loaded; MIDI is always built in, MP3/OGG/etc.
+        // need their respective dynamic libraries (libmpg123, libvorbis).
+        // Late-MIDP games ship MP3 background music; covering that codec
+        // unblocks audio in many Connect2Media / EA / JAMDAT titles.
+        int requested = MIX_INIT_MID | MIX_INIT_MP3 | MIX_INIT_OGG
+                      | MIX_INIT_FLAC | MIX_INIT_MOD;
+        int init_flags = Mix_Init(requested);
         // 48 kHz matches Android's native rate on Pixel 7; buffer bumped to
         // 4096 to exceed AAudio's 1772-frame burst window. Too small and the
         // stream auto-pauses between callbacks before samples are ready.
@@ -3999,8 +4006,9 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
         else {
             int freq = 0, chans = 0; Uint16 fmt = 0;
             Mix_QuerySpec(&freq, &fmt, &chans);
-            fprintf(stderr, "[audio] device open: %dHz fmt=0x%x ch=%d init=0x%x\n",
-                    freq, fmt, chans, init_flags);
+            fprintf(stderr, "[audio] device open: %dHz fmt=0x%x ch=%d "
+                    "init=0x%x (requested=0x%x)\n",
+                    freq, fmt, chans, init_flags, requested);
             int n = Mix_GetNumMusicDecoders();
             fprintf(stderr, "[audio] music decoders (%d):", n);
             for (int i = 0; i < n; ++i) fprintf(stderr, " %s", Mix_GetMusicDecoder(i));
@@ -4047,25 +4055,56 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
             pd.buf = std::move(data);
             pd.rw = SDL_RWFromConstMem(pd.buf.data(), (int)pd.buf.size());
 
-            bool is_midi = content_type.find("midi") != std::string::npos ||
-                           content_type.find("MIDI") != std::string::npos;
-            // Also detect by file signature
-            if (!is_midi && pd.buf.size() >= 4 &&
-                pd.buf[0] == 'M' && pd.buf[1] == 'T' &&
-                pd.buf[2] == 'h' && pd.buf[3] == 'd')
-                is_midi = true;
+            // Classify into a "music" format (streamed: MIDI, MP3, OGG,
+            // FLAC, MOD) or a "chunk" format (PCM WAV, raw). Music goes
+            // through Mix_LoadMUS_RW which handles all the streaming
+            // codecs uniformly; chunks go through Mix_LoadWAV_RW.
+            //
+            // Detection: content-type hints first, then magic-byte sniff.
+            // The byte sniff is the more reliable signal — MIDP content
+            // types are inconsistent across phones and games often pass
+            // generic "audio/x-mp3" or "audio/mpeg" (or nothing useful).
+            auto contains_ic = [&](const char* needle) {
+                std::string ct = content_type;
+                std::string nd = needle;
+                for (auto& c : ct) c = (char)std::tolower((unsigned char)c);
+                for (auto& c : nd) c = (char)std::tolower((unsigned char)c);
+                return ct.find(nd) != std::string::npos;
+            };
+            bool is_music = contains_ic("midi") || contains_ic("mid")
+                         || contains_ic("mpeg") || contains_ic("mp3")
+                         || contains_ic("ogg")  || contains_ic("vorbis")
+                         || contains_ic("flac") || contains_ic("xm")
+                         || contains_ic("mod");
+            const uint8_t* h = pd.buf.data();
+            size_t hn = pd.buf.size();
+            if (!is_music && hn >= 4) {
+                // MIDI: 'MThd'
+                if (h[0]=='M' && h[1]=='T' && h[2]=='h' && h[3]=='d') is_music = true;
+                // MP3: ID3v2 tag, or MPEG frame sync (0xFFE0 mask)
+                else if (h[0]=='I' && h[1]=='D' && h[2]=='3') is_music = true;
+                else if (h[0]==0xFF && (h[1] & 0xE0) == 0xE0) is_music = true;
+                // OGG: 'OggS'
+                else if (h[0]=='O' && h[1]=='g' && h[2]=='g' && h[3]=='S') is_music = true;
+                // FLAC: 'fLaC'
+                else if (h[0]=='f' && h[1]=='L' && h[2]=='a' && h[3]=='C') is_music = true;
+                // MOD: 4-letter signature at offset 1080 ("M.K.", "FLT4", etc.).
+                // Don't bother sniffing — content-type catches most cases.
+            }
 
-            if (is_midi) {
+            if (is_music) {
                 pd.music = Mix_LoadMUS_RW(pd.rw, 0);
                 if (!pd.music) {
-                    fprintf(stderr, "[audio] Mix_LoadMUS_RW failed: %s (size=%zu, head=", Mix_GetError(), pd.buf.size());
+                    fprintf(stderr, "[audio] Mix_LoadMUS_RW failed: %s (size=%zu, head=",
+                            Mix_GetError(), pd.buf.size());
                     size_t n = std::min<size_t>(16, pd.buf.size());
                     for (size_t i = 0; i < n; ++i) fprintf(stderr, "%02X ", pd.buf[i]);
                     fprintf(stderr, ")\n");
-                    fprintf(stderr, "[audio] Mix_HasMusicDecoder(TIMIDITY)=%d, Mix_GetNumMusicDecoders=%d\n",
-                            Mix_HasMusicDecoder("TIMIDITY"), Mix_GetNumMusicDecoders());
-                    for (int i = 0; i < Mix_GetNumMusicDecoders(); ++i)
-                        fprintf(stderr, "[audio]   decoder[%d]=%s\n", i, Mix_GetMusicDecoder(i));
+                    fprintf(stderr,
+                        "[audio] Mix_HasMusicDecoder(MP3)=%d (TIMIDITY)=%d (OGG)=%d\n",
+                        Mix_HasMusicDecoder("MP3"),
+                        Mix_HasMusicDecoder("TIMIDITY"),
+                        Mix_HasMusicDecoder("OGG"));
                 }
             } else {
                 pd.chunk = Mix_LoadWAV_RW(pd.rw, 0);
@@ -4124,9 +4163,16 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
         "getSupportedContentTypes",
         "(Ljava/lang/String;)[Ljava/lang/String;",
         [](VM& v, Frame& f, std::span<Slot>) {
+            // Mirror the actual SDL2_mixer codec set we initialise. Games
+            // sometimes branch on this list to pick which assets to load
+            // (e.g. preferring MP3 over OGG when both are bundled), so it
+            // pays to be honest rather than over-claim.
             const char* types[] = {
                 "audio/midi", "audio/mid", "audio/x-mid",
-                "audio/mpeg", "audio/x-wav", "audio/wav", "audio/x-tone-seq"
+                "audio/mpeg", "audio/mp3", "audio/x-mp3",
+                "audio/ogg",  "audio/x-ogg", "application/ogg",
+                "audio/x-wav", "audio/wav",
+                "audio/x-tone-seq",
             };
             int n = (int)(sizeof(types)/sizeof(types[0]));
             ObjRef arr = v.heap().alloc_ref_array(n,
@@ -4532,4 +4578,23 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
         "setNativeContents0",
         "(ILjavax/microedition/lcdui/ImageData;[ILjava/lang/String;)Z",
         [](VM&, Frame& f, std::span<Slot>) { f.push_int(0); });
+
+    // ── GC root source ───────────────────────────────────────────────────────
+    // Mark the keys (Java objects we still hold native data for) and any
+    // ObjRef values stored alongside them.
+    vm.heap().register_root_source([](const Heap::MarkFn& mark) {
+        for (auto& kv : g_alerts)         { mark(kv.first); }
+        for (auto& kv : g_streams)        { mark(kv.first); }
+        for (auto& kv : g_string_buffers) { mark(kv.first); }
+        for (auto& kv : g_integers)       { mark(kv.first); }
+        for (auto& kv : g_hashtables) {
+            mark(kv.first);
+            for (auto& pair : kv.second) { mark(pair.first); mark(pair.second); }
+        }
+        for (auto& kv : g_vectors) {
+            mark(kv.first);
+            for (ObjRef r : kv.second) mark(r);
+        }
+        for (auto& kv : g_command_listeners) { mark(kv.first); mark(kv.second); }
+    });
 }

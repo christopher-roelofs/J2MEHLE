@@ -118,6 +118,13 @@ public:
     // Exposed for diagnostic use / the old pending_thread_count() callers.
     size_t ready_count() const;
 
+    // Iterate every known thread (any state, including Dead). Used by the GC
+    // root scan to walk every live frame across every Java thread.
+    template <class F>
+    void for_each_thread(F&& fn) {
+        for (auto& t : m_threads) fn(t.get());
+    }
+
 #ifdef __EMSCRIPTEN__
     // Internal — exposed so the fiber-entry thunk can swap back to the
     // scheduler fiber after a thread finishes. Do not dereference directly

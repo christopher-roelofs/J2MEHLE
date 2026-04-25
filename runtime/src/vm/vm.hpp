@@ -223,4 +223,8 @@ public:
 private:
     // ── Internal execution ────────────────────────────────────────────────────
     void exec_frame(Frame& frame);
+
+    // Wires the always-on root sources into m_heap. Called from each
+    // constructor.
+    void register_default_roots();
 };

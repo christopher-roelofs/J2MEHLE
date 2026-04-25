@@ -59,7 +59,21 @@ void install_signal_handlers() {
 
 void print_usage(const char* argv0) {
     std::cerr <<
-        "usage: " << argv0 << " <file.jar> <MIDletClass> [WxH] [options]\n"
+        "usage: " << argv0 << " <file.jar> [MIDletClass] [WxH] [options]\n"
+        "\n"
+        "MIDletClass is read from the JAR's META-INF/MANIFEST.MF\n"
+        "(MIDlet-1 attribute) when omitted. WxH may also be passed via\n"
+        "--resolution.\n"
+        "\n"
+        "Display:\n"
+        "  --resolution WxH     Override screen resolution (e.g. 240x320).\n"
+        "                       Wins over config.json. Same effect as the\n"
+        "                       positional [WxH] form, just clearer.\n"
+        "  --auto-res           Try to detect target screen resolution from\n"
+        "                       manifest hints + PNG-mode dimensions. Off by\n"
+        "                       default — heuristic, sometimes wrong; pass\n"
+        "                       an explicit --resolution for guaranteed-correct\n"
+        "                       sizing.\n"
         "\n"
         "Automation / headless:\n"
         "  --headless           No SDL window. Games render to an offscreen\n"
@@ -77,11 +91,70 @@ void print_usage(const char* argv0) {
         "  --quiet              Silence startup banner.\n"
         "  --bios PATH          Optional classes.jar with MIDP/CLDC framework\n"
         "                       impls (e.g. compiled phoneME sources). Game\n"
-        "                       jar shadows BIOS on name collision.\n"
-        "  --auto-res           Try to detect target screen resolution from\n"
-        "                       manifest hints + PNG-mode dimensions. Off by\n"
-        "                       default — heuristic, sometimes wrong; pass\n"
-        "                       an explicit WxH for guaranteed-correct sizing.\n";
+        "                       jar shadows BIOS on name collision.\n";
+}
+
+// Read META-INF/MANIFEST.MF and pull the MIDlet-1 third comma-separated
+// field — the main class. MIDP-2.0 format:
+//     MIDlet-1: <display name>, <icon path>, <main class>
+// Returns empty string when the manifest is missing or doesn't have the
+// attribute.
+std::string detect_midlet_class(const JarFile& jar) {
+    if (!jar.has("META-INF/MANIFEST.MF")) return {};
+    const auto& bytes = jar.get("META-INF/MANIFEST.MF");
+    std::string text(bytes.begin(), bytes.end());
+
+    // Walk lines, find one starting (case-insensitive) with "MIDlet-1:".
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t eol = text.find('\n', pos);
+        if (eol == std::string::npos) eol = text.size();
+        std::string line = text.substr(pos, eol - pos);
+        // Strip trailing CR
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        // Case-insensitive prefix check
+        const std::string key = "MIDlet-1:";
+        if (line.size() >= key.size()) {
+            bool match = true;
+            for (size_t i = 0; i < key.size(); ++i) {
+                char a = line[i], b = key[i];
+                if (a >= 'A' && a <= 'Z') a += 32;
+                if (b >= 'A' && b <= 'Z') b += 32;
+                if (a != b) { match = false; break; }
+            }
+            if (match) {
+                std::string val = line.substr(key.size());
+                // Trim leading whitespace
+                size_t s = val.find_first_not_of(" \t");
+                if (s != std::string::npos) val.erase(0, s);
+                // Split on ',' — third field is the class.
+                std::vector<std::string> parts;
+                size_t p = 0;
+                while (p <= val.size()) {
+                    size_t c = val.find(',', p);
+                    if (c == std::string::npos) c = val.size();
+                    std::string tok = val.substr(p, c - p);
+                    // Trim
+                    size_t l = tok.find_first_not_of(" \t");
+                    size_t r = tok.find_last_not_of(" \t");
+                    tok = (l == std::string::npos) ? "" : tok.substr(l, r - l + 1);
+                    parts.push_back(tok);
+                    p = c + 1;
+                }
+                if (parts.size() >= 3) return parts[2];
+                return {};
+            }
+        }
+        pos = eol + 1;
+    }
+    return {};
+}
+
+// True if `s` looks like a "WxH" resolution token (e.g. "240x320").
+bool looks_like_resolution(const std::string& s) {
+    int w = 0, h = 0;
+    int n = std::sscanf(s.c_str(), "%dx%d", &w, &h);
+    return n == 2 && w > 0 && h > 0;
 }
 
 int avk_from_name(const std::string& s) {
@@ -181,6 +254,7 @@ int main(int argc, char* argv[]) {
     std::string ppm_path;
     std::string keys_arg;
     std::string bios_path;
+    std::string resolution_flag;  // from --resolution; supersedes positional WxH
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -199,6 +273,7 @@ int main(int argc, char* argv[]) {
         else if (a == "--ppm")      ppm_path   = need("--ppm");
         else if (a == "--keys")     keys_arg   = need("--keys");
         else if (a == "--bios")     bios_path  = need("--bios");
+        else if (a == "--resolution" || a == "--res") resolution_flag = need(a.c_str());
         else if (a == "--auto-res") { extern bool g_auto_res; g_auto_res = true; }
         else if (a == "--help" || a == "-h") { print_usage(argv[0]); return 0; }
         else if (!a.empty() && a[0] == '-') {
@@ -209,9 +284,29 @@ int main(int argc, char* argv[]) {
         else pos.push_back(argv[i]);
     }
 
-    if (pos.size() < 2) {
+    if (pos.empty()) {
         print_usage(argv[0]);
         return 1;
+    }
+
+    // Disambiguate positionals after the JAR. The pre-existing CLI was
+    // `<jar> <class> [WxH]`; we now allow class to be omitted (read from
+    // manifest) and WxH to be passed via --resolution. Recognised forms:
+    //   <jar>
+    //   <jar> <class>
+    //   <jar> <WxH>
+    //   <jar> <class> <WxH>
+    //   <jar> <WxH> <class>      (order-tolerant)
+    // Anything matching `\d+x\d+` is treated as a resolution; the other
+    // positional (if present) is the MIDlet class.
+    const char* explicit_class = nullptr;
+    const char* positional_wh  = nullptr;
+    for (size_t i = 1; i < pos.size(); ++i) {
+        if (looks_like_resolution(pos[i])) {
+            if (!positional_wh) positional_wh = pos[i];
+        } else {
+            if (!explicit_class) explicit_class = pos[i];
+        }
     }
 
     // Per-game config: ~/.j2me/<jar-stem>/config.json. Values here are
@@ -233,13 +328,18 @@ int main(int argc, char* argv[]) {
     Display::instance().overlay().prefer_layout_by_name(cfg.keypad_layout);
     Display::instance().overlay().prefer_visible(cfg.keypad_visible);
 
-    // Optional resolution override: "176x220" positional — wins over config.
-    if (pos.size() >= 3) {
-        int w = 0, h = 0;
-        if (sscanf(pos[2], "%dx%d", &w, &h) == 2 && w > 0 && h > 0) {
-            g_screen_w = w;
-            g_screen_h = h;
-            g_screen_explicit = true;
+    // Optional resolution override. --resolution flag wins over a
+    // positional WxH; either wins over config.json.
+    {
+        const char* wh = !resolution_flag.empty() ? resolution_flag.c_str()
+                                                  : positional_wh;
+        if (wh) {
+            int w = 0, h = 0;
+            if (std::sscanf(wh, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) {
+                g_screen_w = w;
+                g_screen_h = h;
+                g_screen_explicit = true;
+            }
         }
     }
 
@@ -266,6 +366,20 @@ int main(int argc, char* argv[]) {
 
     try {
         JarFile jar(pos[0]);
+
+        // Resolve the MIDlet class. Explicit positional wins; otherwise
+        // pull MIDlet-1 from META-INF/MANIFEST.MF.
+        std::string midlet_class = explicit_class ? explicit_class
+                                                  : detect_midlet_class(jar);
+        if (midlet_class.empty()) {
+            std::cerr << "could not determine MIDlet class — pass it explicitly\n"
+                         "(no MIDlet-1 attribute in " << pos[0]
+                      << "'s manifest)\n";
+            return 1;
+        }
+        if (!explicit_class && !quiet)
+            std::cerr << "[manifest] MIDlet class: " << midlet_class << "\n";
+
         std::unique_ptr<VM> vm_up;
         if (bios_path.empty()) {
             vm_up = std::make_unique<VM>(pos[0]);
@@ -279,6 +393,37 @@ int main(int argc, char* argv[]) {
         register_graphics_natives(vm, jar);
         register_m3g_natives(vm, jar);
         register_lcdui_natives(vm);
+
+        // ── GC tuning via env vars ───────────────────────────────────────────
+        // J2ME_GC=0                 → disable GC entirely (emergency fallback)
+        // J2ME_GC_THRESHOLD=<MB>    → force a smaller threshold for test runs
+        // The default threshold is set by the VM constructor (32 MB game,
+        // 64 MB with BIOS). Most short MIDlets stay well under either.
+        const bool gc_trace = []() {
+            const char* t = std::getenv("J2ME_GC_TRACE");
+            return t && *t == '1';
+        }();
+        if (const char* off = std::getenv("J2ME_GC"); off && std::string(off) == "0") {
+            vm.heap().disable_gc();
+            if (gc_trace) std::fprintf(stderr, "[gc] disabled (J2ME_GC=0)\n");
+        }
+        if (const char* th = std::getenv("J2ME_GC_THRESHOLD")) {
+            size_t mb = (size_t)std::atoll(th);
+            if (mb > 0) {
+                vm.heap().set_gc_threshold(mb * 1024ull * 1024ull);
+                if (gc_trace) std::fprintf(stderr, "[gc] threshold = %zu MB\n", mb);
+            }
+        }
+        // Test hook: force a GC every N allocations regardless of threshold.
+        // Used to exercise root coverage on small-heap workloads.
+        if (const char* fe = std::getenv("J2ME_GC_FORCE_EVERY")) {
+            uint32_t n = (uint32_t)std::atoll(fe);
+            if (n > 0) {
+                vm.heap().force_gc_every(n);
+                if (gc_trace)
+                    std::fprintf(stderr, "[gc] forcing collection every %u allocs\n", n);
+            }
+        }
 
         // Some titles (e.g. Jamdat framework games) draw via direct Graphics
         // calls and never invoke Canvas.repaint()/GameCanvas.flushGraphics().
@@ -381,8 +526,8 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        if (!quiet) std::cout << "Starting MIDlet: " << pos[1] << "\n";
-        vm.run(pos[1]);
+        if (!quiet) std::cout << "Starting MIDlet: " << midlet_class << "\n";
+        vm.run(midlet_class);
         if (!quiet) std::cout << "MIDlet exited cleanly.\n";
 
     } catch (const QuitRequest&) {

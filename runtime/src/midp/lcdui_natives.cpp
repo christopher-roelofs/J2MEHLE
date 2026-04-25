@@ -791,4 +791,38 @@ void register_lcdui_natives(VM& vm) {
                 if (te.caret > p) te.caret = p;
             });
     }
+
+    // ── GC root source ───────────────────────────────────────────────────────
+    // Mark every key + ObjRef value held by the LCDUI native maps. Lambda
+    // captures function-local statics (g_choices, g_gauges, g_date_fields)
+    // by reference; their addresses are stable for the program lifetime.
+    vm.heap().register_root_source(
+        [&g_choices, &g_gauges, &g_date_fields](const Heap::MarkFn& mark) {
+            for (auto& kv : g_items) {
+                mark(kv.first);
+                mark(kv.second.label);
+                mark(kv.second.item_command_listener);
+                for (ObjRef r : kv.second.commands) mark(r);
+            }
+            for (auto& kv : g_string_text)        { mark(kv.first); mark(kv.second); }
+            for (auto& kv : g_string_appearance)  { mark(kv.first); }
+            for (auto& kv : g_image_item_image)   { mark(kv.first); mark(kv.second); }
+            for (auto& kv : g_image_item_alt_text){ mark(kv.first); mark(kv.second); }
+            for (auto& kv : g_spacer_size)        { mark(kv.first); }
+            for (auto& kv : g_forms) {
+                mark(kv.first);
+                mark(kv.second.title);
+                for (ObjRef r : kv.second.items) mark(r);
+                mark(kv.second.item_state_listener);
+            }
+            for (auto& kv : g_text_entries) { mark(kv.first); mark(kv.second.label); }
+
+            for (auto& kv : g_choices) {
+                mark(kv.first);
+                for (ObjRef r : kv.second.texts)  mark(r);
+                for (ObjRef r : kv.second.images) mark(r);
+            }
+            for (auto& kv : g_gauges)      { mark(kv.first); }
+            for (auto& kv : g_date_fields) { mark(kv.first); }
+        });
 }
