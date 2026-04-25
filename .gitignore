@@ -11,6 +11,7 @@ runtime/android/app/.cxx/
 runtime/android/build/
 runtime/android/local.properties
 launcher/.gradle/
+launcher/.kotlin/
 launcher/build/
 *.o
 *.obj

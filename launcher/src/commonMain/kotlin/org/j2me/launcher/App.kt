@@ -7,6 +7,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -30,7 +31,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -45,61 +45,24 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
-import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Window
-import androidx.compose.ui.window.application
-import androidx.compose.ui.window.rememberWindowState
-import androidx.compose.ui.window.WindowState
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.io.File
-import javax.swing.JFileChooser
-import javax.swing.UIManager
 
 /**
- * Where we last scanned. Persisted to ~/.j2me/launcher.cfg so the library
- * doesn't have to be re-picked every run. Minimal file format — one line,
- * the absolute path — because there's only one setting worth remembering
- * for now.
+ * Top-level launcher composable. Platform entrypoints (Window/Activity/
+ * UIViewController/CanvasBasedWindow) wrap this in their native shell.
+ *
+ * [setLauncherVisible] is desktop-only signalling — when a game launches,
+ * desktop hides its window for the duration of the run. Other platforms
+ * pass a no-op.
  */
-private val CONFIG_FILE = File(System.getProperty("user.home"), ".j2me/launcher.cfg")
-
-private fun loadLastLibrary(): File? {
-    return runCatching { File(CONFIG_FILE.readText().trim()).takeIf { it.isDirectory } }
-        .getOrNull()
-}
-
-private fun saveLastLibrary(dir: File) {
-    runCatching {
-        CONFIG_FILE.parentFile?.mkdirs()
-        CONFIG_FILE.writeText(dir.absolutePath)
-    }
-}
-
-fun main() = application {
-    val windowState = rememberWindowState(width = 960.dp, height = 720.dp)
-    // Visibility is state-driven so the launcher can hide itself for the
-    // duration of a game run — see LauncherScreen's onLaunch handler.
-    // Compose's Window composable recomposes on `visible` changes without
-    // tearing down its contents, so library state stays put.
-    var launcherVisible by remember { mutableStateOf(true) }
-    Window(
-        onCloseRequest = ::exitApplication,
-        title = "j2me launcher",
-        state = windowState,
-        visible = launcherVisible,
-    ) {
-        MaterialTheme(colorScheme = darkColorScheme()) {
-            Surface(color = MaterialTheme.colorScheme.background) {
-                LauncherScreen(
-                    setLauncherVisible = { launcherVisible = it },
-                )
-            }
+@Composable
+fun LauncherApp(setLauncherVisible: (Boolean) -> Unit = {}) {
+    MaterialTheme(colorScheme = darkColorScheme()) {
+        Surface(color = MaterialTheme.colorScheme.background) {
+            LauncherScreen(setLauncherVisible = setLauncherVisible)
         }
     }
 }
@@ -117,25 +80,19 @@ private fun LauncherScreen(setLauncherVisible: (Boolean) -> Unit) {
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
-    // Keep currentDir in sync when the root changes — picking a new library
-    // folder should reset navigation to that folder, not leave us stranded
-    // inside a subdir of the previous root.
     LaunchedEffect(libraryDir) {
         currentDir = libraryDir
     }
 
-    // Rescan whenever the active folder changes. Off the main thread because
-    // parsing 100+ JARs for manifest + icon blocks for several hundred ms.
     LaunchedEffect(currentDir) {
         val dir = currentDir ?: return@LaunchedEffect
         scanning = true
-        items = withContext(Dispatchers.IO) { scanDir(dir) }
+        items = scanDir(dir)
         scanning = false
     }
 
-    // Whether we're below the chosen library root — drives the back button.
     val canGoBack = libraryDir != null && currentDir != null &&
-        currentDir!!.absoluteFile != libraryDir!!.absoluteFile
+        !samePath(currentDir!!, libraryDir!!)
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
@@ -144,7 +101,7 @@ private fun LauncherScreen(setLauncherVisible: (Boolean) -> Unit) {
                 navigationIcon = {
                     if (canGoBack) {
                         IconButton(onClick = {
-                            currentDir = currentDir?.parentFile ?: libraryDir
+                            currentDir = parentDir(currentDir!!) ?: libraryDir
                         }) {
                             Icon(
                                 Icons.AutoMirrored.Filled.ArrowBack,
@@ -156,7 +113,7 @@ private fun LauncherScreen(setLauncherVisible: (Boolean) -> Unit) {
                 title = {
                     val games = items.count { it is LibraryItem.Game }
                     val folders = items.count { it is LibraryItem.Folder }
-                    val where = currentDir?.name ?: "j2me launcher"
+                    val where = currentDir?.let { leafName(it) } ?: "j2me launcher"
                     val counts = buildString {
                         if (folders > 0) append("$folders folder${if (folders == 1) "" else "s"}")
                         if (games > 0) {
@@ -170,10 +127,12 @@ private fun LauncherScreen(setLauncherVisible: (Boolean) -> Unit) {
                 },
                 actions = {
                     IconButton(onClick = {
-                        val picked = pickDirectory()
-                        if (picked != null) {
-                            libraryDir = picked
-                            saveLastLibrary(picked)
+                        scope.launch {
+                            val picked = pickDirectory()
+                            if (picked != null) {
+                                libraryDir = picked
+                                saveLastLibrary(picked)
+                            }
                         }
                     }) {
                         Icon(Icons.Default.FolderOpen, contentDescription = "Choose library folder")
@@ -191,10 +150,12 @@ private fun LauncherScreen(setLauncherVisible: (Boolean) -> Unit) {
         Box(Modifier.fillMaxSize().padding(padding)) {
             when {
                 libraryDir == null -> EmptyStatePrompt(onPick = {
-                    val picked = pickDirectory()
-                    if (picked != null) {
-                        libraryDir = picked
-                        saveLastLibrary(picked)
+                    scope.launch {
+                        val picked = pickDirectory()
+                        if (picked != null) {
+                            libraryDir = picked
+                            saveLastLibrary(picked)
+                        }
                     }
                 })
                 scanning -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -202,7 +163,7 @@ private fun LauncherScreen(setLauncherVisible: (Boolean) -> Unit) {
                 }
                 items.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
-                        "Nothing here — ${currentDir?.absolutePath}",
+                        "Nothing here — ${currentDir ?: ""}",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
@@ -211,19 +172,10 @@ private fun LauncherScreen(setLauncherVisible: (Boolean) -> Unit) {
                     onOpenFolder = { folder -> currentDir = folder },
                     onLaunch = { entry ->
                         scope.launch {
-                            val process = try {
-                                LaunchRuntime.launch(entry)
+                            try {
+                                launchGame(entry, setLauncherVisible)
                             } catch (e: Exception) {
                                 snackbar.showSnackbar("Launch failed: ${e.message}")
-                                return@launch
-                            }
-                            // Hide the launcher while the game is in focus, then
-                            // restore when the runtime subprocess exits.
-                            setLauncherVisible(false)
-                            try {
-                                withContext(Dispatchers.IO) { process.waitFor() }
-                            } finally {
-                                setLauncherVisible(true)
                             }
                         }
                     },
@@ -247,8 +199,10 @@ private fun EmptyStatePrompt(onPick: () -> Unit) {
             modifier = Modifier.size(64.dp),
         )
         Spacer(Modifier.height(16.dp))
-        Text("Pick your games folder to get started",
-             color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(
+            "Pick your games folder to get started",
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         Spacer(Modifier.height(8.dp))
         IconButton(onClick = onPick) {
             Icon(Icons.Default.FolderOpen, contentDescription = "Choose library folder")
@@ -260,32 +214,28 @@ private fun EmptyStatePrompt(onPick: () -> Unit) {
 @Composable
 private fun LibraryList(
     items: List<LibraryItem>,
-    onOpenFolder: (File) -> Unit,
+    onOpenFolder: (String) -> Unit,
     onLaunch: (GameEntry) -> Unit,
 ) {
-    // Discover keypad layouts once per list render — cheap (just a dir
-    // listing) and the result feeds every per-game config dialog opened
-    // from this list.
     val layouts = remember { discoverKeypadLayouts() }
-    // Which game's config dialog is currently open (if any).
     var configFor by remember { mutableStateOf<GameEntry?>(null) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 8.dp),
+        contentPadding = PaddingValues(vertical = 8.dp),
     ) {
         items(
             items = items,
             key = { item ->
                 when (item) {
-                    is LibraryItem.Folder -> "F:" + item.dir.absolutePath
-                    is LibraryItem.Game   -> "G:" + item.entry.jarPath.absolutePath
+                    is LibraryItem.Folder -> "F:" + item.path
+                    is LibraryItem.Game -> "G:" + item.entry.jarPath
                 }
             },
         ) { item ->
             when (item) {
                 is LibraryItem.Folder ->
-                    FolderRow(item, onClick = { onOpenFolder(item.dir) })
+                    FolderRow(item, onClick = { onOpenFolder(item.path) })
                 is LibraryItem.Game ->
                     GameRow(
                         item.entry,
@@ -315,9 +265,6 @@ private fun FolderRow(folder: LibraryItem.Folder, onClick: () -> Unit) {
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // Mirror GameRow's icon slot so folder and game rows align to the
-        // same left edge. Folder icon uses the same tinted surface as the
-        // game icon fallback for visual consistency.
         Box(
             modifier = Modifier
                 .size(48.dp)
@@ -365,9 +312,6 @@ private fun GameRow(
     ) {
         GameIcon(entry)
         Spacer(Modifier.size(14.dp))
-        // Title column takes whatever's left after icon (left) and the
-        // overflow button (right). weight(1f) lets the title truncate on
-        // narrow windows instead of pushing the menu button off-screen.
         Column(Modifier.weight(1f)) {
             Text(
                 entry.displayTitle,
@@ -389,8 +333,6 @@ private fun GameRow(
                 )
             }
         }
-        // Three-dot overflow → per-game config dialog. Stops the row's
-        // outer click so opening settings doesn't also launch the game.
         IconButton(onClick = onConfig) {
             Icon(
                 Icons.Default.MoreVert,
@@ -418,8 +360,6 @@ private fun GameIcon(entry: GameEntry) {
                 bitmap = icon,
                 contentDescription = null,
                 modifier = Modifier.size(36.dp),
-                // MIDP icons are tiny (typically 12-24 px). Use nearest-neighbour
-                // so sprites don't get smeared when upscaled into the row.
                 filterQuality = FilterQuality.None,
             )
         } else {
@@ -430,28 +370,4 @@ private fun GameIcon(entry: GameEntry) {
             )
         }
     }
-}
-
-/**
- * Directory picker. Swing's JFileChooser with DIRECTORIES_ONLY is the only
- * cross-platform option that reliably picks a folder *containing subfolders*
- * — AWT's FileDialog in directory mode silently refuses those on Linux.
- *
- * Uses the system look-and-feel so the dialog matches GTK/KDE/macOS/Windows
- * chrome rather than Swing's Metal default.
- */
-private fun pickDirectory(): File? {
-    runCatching {
-        UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName())
-    }
-    val chooser = JFileChooser().apply {
-        dialogTitle = "Pick games folder"
-        fileSelectionMode = JFileChooser.DIRECTORIES_ONLY
-        // Starting point: prior selection > user home. Users almost always
-        // want to re-select from the same parent tree.
-        val start = loadLastLibrary()?.parentFile ?: File(System.getProperty("user.home"))
-        currentDirectory = start
-    }
-    val result = chooser.showOpenDialog(null)
-    return if (result == JFileChooser.APPROVE_OPTION) chooser.selectedFile else null
 }

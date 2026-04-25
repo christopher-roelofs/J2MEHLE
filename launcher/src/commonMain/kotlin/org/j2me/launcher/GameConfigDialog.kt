@@ -1,14 +1,11 @@
 package org.j2me.launcher
 
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material3.AlertDialog
@@ -16,6 +13,8 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -29,14 +28,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 
-/**
- * Per-game settings dialog. Reads the current config from disk on open,
- * lets the user edit, writes back on Save. Cancel discards.
- *
- * Field set is the same one the runtime understands today (resolution,
- * keypad layout, keypad visible). Adding more is "extend GameConfig +
- * one widget here" — no plumbing in between.
- */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GameConfigDialog(
@@ -45,7 +36,7 @@ fun GameConfigDialog(
     onDismiss: () -> Unit,
 ) {
     val stem = jarStem(entry.jarPath)
-    val initial = remember(stem) { GameConfig.load(stem) }
+    val initial = remember(stem) { loadGameConfig(stem) }
 
     var resolution by remember { mutableStateOf(initial.resolution) }
     var layout by remember { mutableStateOf(initial.keypadLayout) }
@@ -72,9 +63,14 @@ fun GameConfigDialog(
         },
         confirmButton = {
             TextButton(onClick = {
-                GameConfig(resolution.trim().ifEmpty { "auto" },
-                           layout.trim().ifEmpty { "minimal" },
-                           visible).save(stem)
+                saveGameConfig(
+                    stem,
+                    GameConfig(
+                        resolution.trim().ifEmpty { "auto" },
+                        layout.trim().ifEmpty { "minimal" },
+                        visible,
+                    ),
+                )
                 onDismiss()
             }) { Text("Save") }
         },
@@ -84,10 +80,6 @@ fun GameConfigDialog(
     )
 }
 
-// Resolution suggestions — the same canonical feature-phone screen set
-// freej2me-plus ships in AWTGUI.supportedResolutions. "auto" goes first
-// to keep it the natural default. Users can still type a custom WxH
-// straight into the field; the dropdown is just the suggestion list.
 private val COMMON_RESOLUTIONS = listOf(
     "auto",
     "96x65", "101x64", "101x80",
@@ -111,18 +103,12 @@ private val COMMON_RESOLUTIONS = listOf(
 @Composable
 private fun LabeledField(label: String, content: @Composable () -> Unit) {
     Column {
-        Text(label, style = androidx.compose.material3.MaterialTheme.typography.labelMedium)
+        Text(label, style = MaterialTheme.typography.labelMedium)
         Spacer(Modifier.height(4.dp))
         content()
     }
 }
 
-/**
- * Minimal Compose dropdown — text field + chevron acts as the anchor,
- * a popup with the layout names underneath. Material 3 ships an
- * ExposedDropdownMenuBox for this on Android but not yet on Desktop, so
- * we build it manually from primitives.
- */
 @Composable
 private fun DropdownPicker(
     selected: String,
@@ -136,7 +122,7 @@ private fun DropdownPicker(
             onValueChange = onPick,
             singleLine = true,
             trailingIcon = {
-                androidx.compose.material3.IconButton(onClick = { open = !open }) {
+                IconButton(onClick = { open = !open }) {
                     Icon(Icons.Default.ArrowDropDown, contentDescription = "Open layouts")
                 }
             },
