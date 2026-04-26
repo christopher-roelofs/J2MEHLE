@@ -1042,6 +1042,26 @@ void register_graphics_natives(VM& vm, const JarFile& jar) {
                 fprintf(stderr, "[draw] fillRect (%d,%d) %dx%d color=0x%x\n",
                         x, y, w, h, gfx_color(self));
             fill_rect_on(gfx_surface(self), gfx_color(self), x, y, w, h);
+            // Canvas-size hint. Many older games (Lumines is the canonical
+            // example) hardcode their internal canvas to a feature-phone
+            // resolution like 128×160 with no manifest signal. They paint
+            // a screen-clear fillRect(0,0,W,H) every frame; if W/H are
+            // significantly smaller than our display, the game's content
+            // ends up tucked in one corner with the rest unpainted.
+            // Log once so the user knows to set --resolution / config.json.
+            static bool s_hinted = false;
+            if (!s_hinted && x == 0 && y == 0 &&
+                w >= 96 && h >= 96 &&
+                w < g_screen_w && h < g_screen_h &&
+                (w * 2 <= g_screen_w || h * 2 <= g_screen_h)) {
+                s_hinted = true;
+                fprintf(stderr,
+                    "[hint] game's first full-screen fillRect was %dx%d but "
+                    "display is %dx%d — if rendering looks corner-tucked, "
+                    "rerun with --resolution %dx%d (or set \"resolution\": "
+                    "\"%dx%d\" in ~/.j2me/<jar-stem>/config.json).\n",
+                    w, h, g_screen_w, g_screen_h, w, h, w, h);
+            }
         });
 
     vm.register_native("javax/microedition/lcdui/Graphics",
