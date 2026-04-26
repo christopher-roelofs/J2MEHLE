@@ -1,0 +1,9 @@
+filename,midlet_name,midlet_vendor,midlet_version,midlet_class,region,resolution,keypad_layout,keypad_visible,status,notes
+Age-of-Empires-II-Mobile_J2ME_EN_v110.jar,Age of Empires 2,In-Fusio,1.1.0,AgeOfEmpires.AgeOfEmpires,EN,auto,minimal,true,playable,Menu + gameplay + soft-key touch work; minor bitmap-font scroll bleed in tutorial.
+bejeweled_240x320-16705.jar,Bejeweled,"Electronic Arts, Inc./BiNPDA",1.5.45,ca.jamdat.flight.J2MEApp,,240x320,minimal,true,playable,Wipe ~/.j2me/bejeweled*/rms/ once if it boots to a white screen.
+bejeweled_3_259076.jar,Bejeweled 3,Electronic Arts Inc.,4.9.74,com.ea.sdk.SDKMIDlet,,auto,minimal,true,broken,Reaches the Enable-Sound dialog; soft-key mapping + M3G gem grid both unresolved.
+new_bejeweled_twist_255052.jar,New Bejeweled Twist,PopCap,1.0.0,Game,,auto,minimal,true,untested,Boots clean under the GC harness; not driven into gameplay yet.
+365 Solitaire (2017)(Connect2Media)(v0.2.3)(a).jar,365 Solitaire,Connect2Media,0.2.3,BoxALMidlet,EN,auto,minimal,true,playable,Plays end-to-end with audio + save; resolution comes from boxal.inf.
+Spore-Origins_J2ME_EN_v4206.jar,SPORE,Electronic Arts,4.20.6,Spore,EN,auto,minimal,true,playable,Minor clipping around background swirls.
+Doom-II-RPG_J2ME_EN_v5997.jar,Doom II RPG,Electronic Arts,5.9.97,App,EN,auto,minimal,true,playable,Textured in-game world.
+Lumines-Mobile_J2ME_EN_v124.jar,Lumines,Gameloft SA,1.2.4,LuminesMIDlet,EN,128x160,minimal,true,playable,Game hardcodes a 128x160 canvas with no manifest hint — resolution must be set explicitly.

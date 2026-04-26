@@ -199,6 +199,22 @@ Edit the JSON with any text editor — changes apply on the next launch.
 Unknown fields and malformed files are ignored (defaults win, with a
 one-line log).
 
+### Known-good config catalogue
+
+`known_games.csv` at the repo root records resolution + keypad presets
++ status for games we've actually verified. 11 columns:
+
+```
+filename, midlet_name, midlet_vendor, midlet_version, midlet_class,
+region, resolution, keypad_layout, keypad_visible, status, notes
+```
+
+Use it to copy a known-good config into your own `~/.j2me/<stem>/config.json`,
+or as a starting point when filing a "this game doesn't work" report.
+Status is one of `playable | partial | broken | untested`. PRs to
+extend the catalogue are welcome — the manifest fields are
+`unzip -p <jar> META-INF/MANIFEST.MF`.
+
 ## On-screen keypad
 
 A virtual keypad renders below the game in a dedicated strip. Taps on
