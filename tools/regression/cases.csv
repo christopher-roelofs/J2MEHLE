@@ -1,0 +1,7 @@
+name,jar,resolution,ticks,tick_ms,keys,tolerance_pct
+aoe-frame5,games/Age-of-Empires-II-Mobile_J2ME_EN_v110.jar,,5,30,,2.0
+bejeweled-frame5,games/bejeweled_240x320-16705.jar,,5,30,,2.0
+solitaire-frame10,games/365-Solitaire-Club_J2ME_EN_v023/365 Solitaire (2017)(Connect2Media)(v0.2.3)(a).jar,,10,30,,2.0
+spore-frame1,games/Spore-Origins_J2ME_EN_v4206.jar,,1,30,,2.0
+doom-rpg-frame10,games/Doom-II-RPG_J2ME_EN_v5997.jar,,10,30,,2.0
+lumines-menu,games/Lumines-Mobile_J2ME_EN_v124.jar,128x160,80,30,FIRE|FIRE|FIRE|FIRE|FIRE,2.0
