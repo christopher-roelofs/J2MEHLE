@@ -1998,6 +1998,15 @@ void register_graphics_natives(VM& vm, const JarFile& jar) {
         MethodDef* pr = canvas_obj->klass->resolve_virtual("pointerReleased", "(II)V");
         MethodDef* pd = canvas_obj->klass->resolve_virtual("pointerDragged",  "(II)V");
         const bool trace = std::getenv("J2ME_TRACE_POINTER") != nullptr;
+        // Optional inter-event delay. Lets the game's state machine settle
+        // between press / drag / release on titles with a sub-state that
+        // takes a frame or two to swap into "tap-active" mode (Bejeweled 3
+        // a.var_int_c → 4 transition). Yielding via SDL_Delay lets the
+        // scheduler tick its other threads / animations.
+        int delay_ms = 0;
+        if (const char* s = std::getenv("J2ME_TOUCH_DELAY_MS"))
+            delay_ms = std::max(0, std::atoi(s));
+        bool first = true;
         for (auto& e : events) {
             MethodDef* m = nullptr;
             const char* kind_s = "?";
@@ -2010,6 +2019,8 @@ void register_graphics_natives(VM& vm, const JarFile& jar) {
                 fprintf(stderr, "[ptr] %s (%d,%d) handler=%s\n",
                         kind_s, e.x, e.y, m ? "yes" : "MISSING");
             if (!m) continue;
+            if (!first && delay_ms > 0) SDL_Delay((Uint32)delay_ms);
+            first = false;
             try {
                 v.invoke(m, canvas_obj->klass, {
                     Slot::from_ref(canvas_ref),
