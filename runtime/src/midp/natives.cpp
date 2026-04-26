@@ -2593,14 +2593,55 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
         "close", "()V",
         "no HTTP backend; nothing to close",
         [](VM&, Frame&, std::span<Slot>) {});
-    vm.register_stub("java/io/OutputStream",
+    // Spec-correct fallbacks for the OutputStream array writes. Per
+    // java.io.OutputStream Javadoc:
+    //   write(byte[] b)              → write(b, 0, b.length)
+    //   write(byte[] b, off, len)    → loop write((int) b[off+i])
+    // Subclasses commonly override only write(int), so without this
+    // forwarding any saved-game / log path that called the array form
+    // silently dropped its bytes. FillGap so a BIOS-provided impl wins.
+    vm.register_fallback("java/io/OutputStream",
         "write", "([B)V",
-        "abstract-base no-op; subclasses should override",
-        [](VM&, Frame&, std::span<Slot>) {});
-    vm.register_stub("java/io/OutputStream",
+        [](VM& v, Frame&, std::span<Slot> args) {
+            ObjRef self = args[0].as_ref();
+            ObjRef arr_ref = args[1].as_ref();
+            HeapObject* arr = v.heap().deref(arr_ref);
+            if (!arr) return;
+            int32_t len = arr->array_length();
+            HeapObject* selfObj = v.heap().deref(self);
+            if (!selfObj || !selfObj->klass) return;
+            MethodDef* m3 = selfObj->klass->resolve_virtual("write", "([BII)V");
+            if (!m3) return;
+            v.invoke(m3, selfObj->klass, std::vector<Slot>{
+                Slot::from_ref(self),
+                Slot::from_ref(arr_ref),
+                Slot::from_int(0),
+                Slot::from_int(len),
+            });
+        });
+    vm.register_fallback("java/io/OutputStream",
         "write", "([BII)V",
-        "abstract-base no-op; subclasses should override",
-        [](VM&, Frame&, std::span<Slot>) {});
+        [](VM& v, Frame&, std::span<Slot> args) {
+            ObjRef self = args[0].as_ref();
+            ObjRef arr_ref = args[1].as_ref();
+            int32_t off = args[2].as_int();
+            int32_t len = args[3].as_int();
+            HeapObject* arr = v.heap().deref(arr_ref);
+            if (!arr) return;
+            int32_t alen = arr->array_length();
+            if (off < 0 || len < 0 || off > alen - len) return;  // bounds
+            HeapObject* selfObj = v.heap().deref(self);
+            if (!selfObj || !selfObj->klass) return;
+            MethodDef* m1 = selfObj->klass->resolve_virtual("write", "(I)V");
+            if (!m1) return;
+            const uint8_t* bytes = arr->array_bytes();
+            for (int32_t i = 0; i < len; ++i) {
+                v.invoke(m1, selfObj->klass, std::vector<Slot>{
+                    Slot::from_ref(self),
+                    Slot::from_int((int32_t)bytes[off + i]),
+                });
+            }
+        });
     vm.register_noop("java/io/OutputStream",
         "flush", "()V",
         "abstract base; spec allows no-op",
