@@ -1,7 +1,7 @@
 filename,midlet_name,midlet_vendor,midlet_version,midlet_class,region,resolution,keypad_layout,keypad_visible,status,notes
 Age-of-Empires-II-Mobile_J2ME_EN_v110.jar,Age of Empires 2,In-Fusio,1.1.0,AgeOfEmpires.AgeOfEmpires,EN,auto,minimal,true,playable,Menu + gameplay + soft-key touch work; minor bitmap-font scroll bleed in tutorial.
 bejeweled_240x320-16705.jar,Bejeweled,"Electronic Arts, Inc./BiNPDA",1.5.45,ca.jamdat.flight.J2MEApp,,240x320,minimal,true,playable,Wipe ~/.j2me/bejeweled*/rms/ once if it boots to a white screen.
-bejeweled_3_259076.jar,Bejeweled 3,Electronic Arts Inc.,4.9.74,com.ea.sdk.SDKMIDlet,,auto,minimal,true,broken,Reaches the Enable-Sound dialog; soft-key mapping + M3G gem grid both unresolved.
+bejeweled_3_259076.jar,Bejeweled 3,Electronic Arts Inc.,4.9.74,com.ea.sdk.SDKMIDlet,,240x400,minimal,true,partial,Game hardcodes 240x400; at 240x320 the soft-key strip is clipped. UI is touch-driven (no MIDP Command API). Menus + tap interaction work. Gem swap is unreliable — game's release handler picks a different source cell than the user pressed; cell-mapping bug is in obfuscated game logic and needs deeper bytecode reading to fix.
 new_bejeweled_twist_255052.jar,New Bejeweled Twist,PopCap,1.0.0,Game,,auto,minimal,true,untested,Boots clean under the GC harness; not driven into gameplay yet.
 365 Solitaire (2017)(Connect2Media)(v0.2.3)(a).jar,365 Solitaire,Connect2Media,0.2.3,BoxALMidlet,EN,auto,minimal,true,playable,Plays end-to-end with audio + save; resolution comes from boxal.inf.
 Spore-Origins_J2ME_EN_v4206.jar,SPORE,Electronic Arts,4.20.6,Spore,EN,auto,minimal,true,playable,Minor clipping around background swirls.

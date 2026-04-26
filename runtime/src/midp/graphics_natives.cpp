@@ -1997,13 +1997,18 @@ void register_graphics_natives(VM& vm, const JarFile& jar) {
         MethodDef* pp = canvas_obj->klass->resolve_virtual("pointerPressed",  "(II)V");
         MethodDef* pr = canvas_obj->klass->resolve_virtual("pointerReleased", "(II)V");
         MethodDef* pd = canvas_obj->klass->resolve_virtual("pointerDragged",  "(II)V");
+        const bool trace = std::getenv("J2ME_TRACE_POINTER") != nullptr;
         for (auto& e : events) {
             MethodDef* m = nullptr;
+            const char* kind_s = "?";
             switch (e.kind) {
-                case Display::PointerKind::Pressed:  m = pp; break;
-                case Display::PointerKind::Released: m = pr; break;
-                case Display::PointerKind::Dragged:  m = pd; break;
+                case Display::PointerKind::Pressed:  m = pp; kind_s = "P"; break;
+                case Display::PointerKind::Released: m = pr; kind_s = "R"; break;
+                case Display::PointerKind::Dragged:  m = pd; kind_s = "D"; break;
             }
+            if (trace)
+                fprintf(stderr, "[ptr] %s (%d,%d) handler=%s\n",
+                        kind_s, e.x, e.y, m ? "yes" : "MISSING");
             if (!m) continue;
             try {
                 v.invoke(m, canvas_obj->klass, {

@@ -414,7 +414,22 @@ bool Display::flush() {
             }
             if (gx < 0) gx = 0; else if (gx >= m_logical_w) gx = m_logical_w - 1;
             if (gy < 0) gy = 0; else if (gy >= m_logical_h) gy = m_logical_h - 1;
-            m_pending_pointers.push_back({PointerKind::Dragged, gx, gy});
+            // Coalesce: SDL motion events are far denser than what
+            // feature-phone games were designed for. Bejeweled 3 has a
+            // hardcoded 6-slot input queue and silently drops events
+            // beyond that, so a fast drag with ~40 SDL motion events
+            // saturates the queue and the swap-detection sees only a
+            // tight cluster near the start. Replacing the most-recent
+            // pending Dragged with the latest position caps drag
+            // delivery at one event per game flush — coarser, but the
+            // game gets the correct trajectory endpoint.
+            if (!m_pending_pointers.empty() &&
+                m_pending_pointers.back().kind == PointerKind::Dragged) {
+                m_pending_pointers.back().x = gx;
+                m_pending_pointers.back().y = gy;
+            } else {
+                m_pending_pointers.push_back({PointerKind::Dragged, gx, gy});
+            }
         }
     }
 
