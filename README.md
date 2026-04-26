@@ -88,7 +88,7 @@ python3 -m http.server 8765   # open http://localhost:8765/j2me.html
 | Lemonade Tycoon | In-game. Audio off by default in-game (not a runtime issue) |
 | Bejeweled 3 (EA/JAMDAT) | Reaches the Enable-Sound dialog; soft-key mapping + M3G gem grid both unresolved |
 | 3D Bomberman Atomic | Needs JSR-184 (M3G) — not implemented, crashes on 3D init |
-| Lumines Mobile | Window opens but stays mostly black — needs more debugging (Nokia FullCanvas) |
+| Lumines Mobile | Playable. Game hardcodes a 128×160 canvas with no manifest hint, so a `"resolution": "128x160"` entry in `~/.j2me/<jar-stem>/config.json` (or `--resolution 128x160` on the CLI) is required — the runtime now logs a `[hint]` line on first launch suggesting this when it spots the size mismatch. |
 
 ## Special handling
 
