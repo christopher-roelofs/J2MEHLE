@@ -2224,6 +2224,20 @@ void register_graphics_natives(VM& vm, const JarFile& jar) {
         "no fields to init; we run full-screen by default",
         [](VM&, Frame&, std::span<Slot>) {});
 
+    // FullCanvas exposes Nokia-specific key-code constants. Games branch on
+    // them — `if (key == FullCanvas.KEY_SOFTKEY1)` — so they need to resolve
+    // to the same MIDP codes the runtime feeds into Canvas.keyPressed.
+    vm.set_static("com/nokia/mid/ui/FullCanvas", "KEY_UP_ARROW",    "I", Slot::from_int(-1));
+    vm.set_static("com/nokia/mid/ui/FullCanvas", "KEY_DOWN_ARROW",  "I", Slot::from_int(-2));
+    vm.set_static("com/nokia/mid/ui/FullCanvas", "KEY_LEFT_ARROW",  "I", Slot::from_int(-3));
+    vm.set_static("com/nokia/mid/ui/FullCanvas", "KEY_RIGHT_ARROW", "I", Slot::from_int(-4));
+    vm.set_static("com/nokia/mid/ui/FullCanvas", "KEY_SOFTKEY3",    "I", Slot::from_int(-5));   // OK / centre
+    vm.set_static("com/nokia/mid/ui/FullCanvas", "KEY_SOFTKEY1",    "I", Slot::from_int(-6));   // left soft
+    vm.set_static("com/nokia/mid/ui/FullCanvas", "KEY_SOFTKEY2",    "I", Slot::from_int(-7));   // right soft
+    vm.set_static("com/nokia/mid/ui/FullCanvas", "KEY_SPACE",       "I", Slot::from_int(-8));
+    vm.set_static("com/nokia/mid/ui/FullCanvas", "KEY_SEND",        "I", Slot::from_int(-10));
+    vm.set_static("com/nokia/mid/ui/FullCanvas", "KEY_END",         "I", Slot::from_int(-11));
+
     // com.nokia.mid.sound.Sound is wired in register_natives() below where
     // SDL_mixer is in scope.
 
@@ -3594,6 +3608,235 @@ void register_graphics_natives(VM& vm, const JarFile& jar) {
                 }
             }
             SDL_UnlockSurface(src);
+        });
+
+    // getPixels(int[], offset, scan, x, y, w, h, format) — int variant of
+    // the short[] form above. Some Nokia titles fetch ARGB8888 directly.
+    vm.register_native("com/nokia/mid/ui/DirectGraphicsImp",
+        "getPixels", "([IIIIIIII)V",
+        [](VM& v, Frame&, std::span<Slot> args) {
+            ObjRef self = args[0].as_ref();
+            auto wrap = g_dg_wrap.find(self);
+            if (wrap == g_dg_wrap.end()) return;
+            SDL_Surface* src = gfx_surface(wrap->second);
+            if (!src) return;
+            HeapObject* arr = v.heap().deref(args[1].as_ref());
+            if (!arr) return;
+            int offset = args[2].as_int();
+            int scan   = args[3].as_int();
+            int x      = args[4].as_int();
+            int y      = args[5].as_int();
+            int w      = args[6].as_int();
+            int h      = args[7].as_int();
+            // format ignored — ints are always ARGB8888 here.
+            Slot* dp = arr->array_slots();
+            int len = arr->array_length();
+            SDL_LockSurface(src);
+            const uint32_t* spix = (const uint32_t*)src->pixels;
+            int spitch = src->pitch / 4;
+            for (int r = 0; r < h; ++r) {
+                int sy = y + r;
+                if (sy < 0 || sy >= src->h) continue;
+                for (int c = 0; c < w; ++c) {
+                    int sx = x + c;
+                    if (sx < 0 || sx >= src->w) continue;
+                    int idx = offset + r * scan + c;
+                    if (idx < 0 || idx >= len) continue;
+                    dp[idx] = Slot::from_int((int32_t)spix[sy * spitch + sx]);
+                }
+            }
+            SDL_UnlockSurface(src);
+        });
+
+    // Triangle / polygon shape ops. JSR-37 specifies these as antialiased
+    // primitives drawn at the given argbColor — independent of whatever
+    // setColor was last called on the wrapped Graphics.
+    auto dg_color_argb = [](int argbColor) -> uint32_t {
+        // Java int → ARGB8888 with the alpha byte preserved. setARGBColor
+        // semantics treat 0x00xxxxxx as "fully transparent" — but most
+        // titles pass 0xFFRRGGBB, so this is mostly a no-op.
+        return (uint32_t)argbColor;
+    };
+
+    vm.register_native("com/nokia/mid/ui/DirectGraphicsImp",
+        "drawTriangle", "(IIIIIII)V",
+        [dg_color_argb](VM&, Frame&, std::span<Slot> args) {
+            ObjRef self = args[0].as_ref();
+            auto wrap = g_dg_wrap.find(self);
+            if (wrap == g_dg_wrap.end()) return;
+            SDL_Surface* dst = gfx_surface(wrap->second);
+            auto t = gfx_tx(wrap->second);
+            uint32_t col = dg_color_argb(args[7].as_int());
+            int x1 = args[1].as_int() + t.x, y1 = args[2].as_int() + t.y;
+            int x2 = args[3].as_int() + t.x, y2 = args[4].as_int() + t.y;
+            int x3 = args[5].as_int() + t.x, y3 = args[6].as_int() + t.y;
+            draw_line_on(dst, col, x1, y1, x2, y2);
+            draw_line_on(dst, col, x2, y2, x3, y3);
+            draw_line_on(dst, col, x3, y3, x1, y1);
+        });
+
+    vm.register_native("com/nokia/mid/ui/DirectGraphicsImp",
+        "fillTriangle", "(IIIIIII)V",
+        [dg_color_argb](VM&, Frame&, std::span<Slot> args) {
+            ObjRef self = args[0].as_ref();
+            auto wrap = g_dg_wrap.find(self);
+            if (wrap == g_dg_wrap.end()) return;
+            SDL_Surface* dst = gfx_surface(wrap->second);
+            auto t = gfx_tx(wrap->second);
+            uint32_t col = dg_color_argb(args[7].as_int());
+            fill_triangle_on(dst, col,
+                             args[1].as_int() + t.x, args[2].as_int() + t.y,
+                             args[3].as_int() + t.x, args[4].as_int() + t.y,
+                             args[5].as_int() + t.x, args[6].as_int() + t.y);
+        });
+
+    // Polygons. Signature: ([IxOff, [IyOff, [Ix, [Iy, nPoints, argbColor)
+    // — wait, Nokia's actual sig is (int[] xPoints, int xOffset, int[]
+    // yPoints, int yOffset, int nPoints, int argbColor). Slot args:
+    //   args[0] = self
+    //   args[1] = xPoints   args[2] = xOffset
+    //   args[3] = yPoints   args[4] = yOffset
+    //   args[5] = nPoints   args[6] = argbColor
+    auto extract_xy = [](VM& v, std::span<Slot> args,
+                         std::vector<int>& xs, std::vector<int>& ys) -> bool {
+        HeapObject* xa = v.heap().deref(args[1].as_ref());
+        HeapObject* ya = v.heap().deref(args[3].as_ref());
+        if (!xa || !ya) return false;
+        int xOff = args[2].as_int();
+        int yOff = args[4].as_int();
+        int n    = args[5].as_int();
+        if (n < 0) return false;
+        const Slot* xs_slots = xa->array_slots();
+        const Slot* ys_slots = ya->array_slots();
+        int xlen = xa->array_length();
+        int ylen = ya->array_length();
+        xs.resize(n); ys.resize(n);
+        for (int i = 0; i < n; ++i) {
+            int xi = xOff + i, yi = yOff + i;
+            xs[i] = (xi >= 0 && xi < xlen) ? xs_slots[xi].as_int() : 0;
+            ys[i] = (yi >= 0 && yi < ylen) ? ys_slots[yi].as_int() : 0;
+        }
+        return true;
+    };
+
+    vm.register_native("com/nokia/mid/ui/DirectGraphicsImp",
+        "drawPolygon", "([II[IIII)V",
+        [dg_color_argb, extract_xy](VM& v, Frame&, std::span<Slot> args) {
+            ObjRef self = args[0].as_ref();
+            auto wrap = g_dg_wrap.find(self);
+            if (wrap == g_dg_wrap.end()) return;
+            SDL_Surface* dst = gfx_surface(wrap->second);
+            auto t = gfx_tx(wrap->second);
+            uint32_t col = dg_color_argb(args[6].as_int());
+            std::vector<int> xs, ys;
+            if (!extract_xy(v, args, xs, ys) || xs.size() < 2) return;
+            for (size_t i = 0; i < xs.size(); ++i) {
+                size_t j = (i + 1) % xs.size();
+                draw_line_on(dst, col,
+                             xs[i] + t.x, ys[i] + t.y,
+                             xs[j] + t.x, ys[j] + t.y);
+            }
+        });
+
+    vm.register_native("com/nokia/mid/ui/DirectGraphicsImp",
+        "fillPolygon", "([II[IIII)V",
+        [dg_color_argb, extract_xy](VM& v, Frame&, std::span<Slot> args) {
+            ObjRef self = args[0].as_ref();
+            auto wrap = g_dg_wrap.find(self);
+            if (wrap == g_dg_wrap.end()) return;
+            SDL_Surface* dst = gfx_surface(wrap->second);
+            auto t = gfx_tx(wrap->second);
+            uint32_t col = dg_color_argb(args[6].as_int());
+            std::vector<int> xs, ys;
+            if (!extract_xy(v, args, xs, ys) || xs.size() < 3) return;
+            // Triangulate as a fan from the first vertex. Concave polygons
+            // render incorrectly under this scheme, but most game uses are
+            // convex (HUD overlays, tile masks).
+            for (size_t i = 1; i + 1 < xs.size(); ++i) {
+                fill_triangle_on(dst, col,
+                                 xs[0]   + t.x, ys[0]   + t.y,
+                                 xs[i]   + t.x, ys[i]   + t.y,
+                                 xs[i+1] + t.x, ys[i+1] + t.y);
+            }
+        });
+
+    // Format introspection. Returning ARGB8888 keeps games on the int[]
+    // drawPixels path, which is the highest-fidelity variant. Some titles
+    // branch on this to pick between int / short / byte buffers.
+    vm.register_native("com/nokia/mid/ui/DirectGraphicsImp",
+        "getNativePixelFormat", "()I",
+        [](VM&, Frame& f, std::span<Slot>) {
+            f.push_int(/*DG_INT_8888_ARGB*/ 8888);
+        });
+
+    // setARGBColor stashes alpha alongside the colour in g_colors; this
+    // accessor returns the high byte. Nokia API; rarely used but cheap.
+    vm.register_native("com/nokia/mid/ui/DirectGraphicsImp",
+        "getAlphaComponent", "()I",
+        [](VM&, Frame& f, std::span<Slot> args) {
+            auto wrap = g_dg_wrap.find(args[0].as_ref());
+            if (wrap == g_dg_wrap.end()) { f.push_int(0xFF); return; }
+            f.push_int((int32_t)((gfx_color(wrap->second) >> 24) & 0xFF));
+        });
+
+    // ── com.nokia.mid.ui.DirectUtils ─────────────────────────────────────────
+    // Standard idiom for obtaining a DirectGraphics from a Graphics.
+    // Without this many Nokia titles silently get null and stop drawing.
+    vm.register_native("com/nokia/mid/ui/DirectUtils",
+        "getDirectGraphics",
+        "(Ljavax/microedition/lcdui/Graphics;)Lcom/nokia/mid/ui/DirectGraphics;",
+        [](VM& v, Frame& f, std::span<Slot> args) {
+            ObjRef g_ref = args[0].as_ref();
+            ClassDef* impl = v.loader().find_or_stub("com/nokia/mid/ui/DirectGraphicsImp");
+            ObjRef dg = v.heap().alloc_object(impl, 0);
+            g_dg_wrap[dg] = g_ref;
+            f.push_ref(dg);
+        });
+
+    // DirectUtils.createImage(int[] argb, int w, int h, boolean processAlpha)
+    // — Nokia counterpart of Image.createRGBImage. Same semantics; we just
+    // rebuild the surface here rather than delegate (small enough).
+    vm.register_native("com/nokia/mid/ui/DirectUtils",
+        "createImage",
+        "([IIIZ)Ljavax/microedition/lcdui/Image;",
+        [make_image_ref](VM& v, Frame& f, std::span<Slot> args) {
+            ObjRef arr_ref = args[0].as_ref();
+            int32_t w = args[1].as_int(), h = args[2].as_int();
+            bool processAlpha = (args[3].as_int() != 0);
+            HeapObject* arr = v.heap().deref(arr_ref);
+            if (!arr || w <= 0 || h <= 0) { f.push_ref(NULL_REF); return; }
+            SDL_Surface* surf = SDL_CreateRGBSurfaceWithFormat(
+                0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
+            if (!surf) { f.push_ref(NULL_REF); return; }
+            SDL_LockSurface(surf);
+            uint32_t* dst = static_cast<uint32_t*>(surf->pixels);
+            int32_t len = arr->array_length();
+            const Slot* elems = arr->array_slots();
+            for (int32_t i = 0; i < std::min(w * h, len); ++i) {
+                uint32_t pixel = static_cast<uint32_t>(elems[i].as_int());
+                if (!processAlpha) pixel |= 0xFF000000u;
+                dst[i] = pixel;
+            }
+            SDL_UnlockSurface(surf);
+            SDL_SetSurfaceBlendMode(surf, SDL_BLENDMODE_BLEND);
+            f.push_ref(make_image_ref(v, surf));
+        });
+
+    // DirectUtils.createImage(int w, int h, int argbColor) — blank image
+    // pre-filled with one colour. Used for procedural fades / overlays.
+    vm.register_native("com/nokia/mid/ui/DirectUtils",
+        "createImage",
+        "(III)Ljavax/microedition/lcdui/Image;",
+        [make_image_ref](VM& v, Frame& f, std::span<Slot> args) {
+            int32_t w = args[0].as_int(), h = args[1].as_int();
+            uint32_t argb = (uint32_t)args[2].as_int();
+            if (w <= 0 || h <= 0) { f.push_ref(NULL_REF); return; }
+            SDL_Surface* surf = SDL_CreateRGBSurfaceWithFormat(
+                0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
+            if (!surf) { f.push_ref(NULL_REF); return; }
+            SDL_FillRect(surf, nullptr, argb);
+            SDL_SetSurfaceBlendMode(surf, SDL_BLENDMODE_BLEND);
+            f.push_ref(make_image_ref(v, surf));
         });
 
     // ── GC root source ───────────────────────────────────────────────────────
