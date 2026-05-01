@@ -1124,12 +1124,36 @@ void VM::exec_frame(Frame& f) {
             auto [klass, fd] = resolve_field(*cf_ptr, bc_u2(code, f.pc));
             f.pc += 2;
             initialize_class(klass);
+            int32_t logged_val = 0;
             if (fd->is_long() || fd->is_double()) {
-                klass->static_slot(fd->slot_index + 1) = f.pop();
-                klass->static_slot(fd->slot_index    ) = f.pop();
+                Slot hi = f.pop(), lo = f.pop();
+                klass->static_slot(fd->slot_index    ) = lo;
+                klass->static_slot(fd->slot_index + 1) = hi;
+                logged_val = lo.as_int();
             } else {
                 Slot val = f.pop();
                 klass->static_slot(fd->slot_index) = val;
+                logged_val = val.as_int();
+            }
+            // Same J2ME_TRACE_FIELD env as PUTFIELD: reuses klass.field
+            // matching so callers can watch static fields too (Farm Tycoon's
+            // d.o, d.p, etc. are all statics on a "constants" class).
+            if (const char* watch = std::getenv("J2ME_TRACE_FIELD")) {
+                std::string full = klass->name + "." + fd->name;
+                std::string list = watch;
+                size_t s = 0;
+                while (s < list.size()) {
+                    size_t e = list.find(',', s);
+                    if (e == std::string::npos) e = list.size();
+                    if (list.compare(s, e - s, full) == 0) {
+                        std::fprintf(stderr, "[putstatic] %s = %d  (in %s.%s)\n",
+                            full.c_str(), logged_val,
+                            f.klass ? f.klass->name.c_str() : "?",
+                            f.method ? f.method->name.c_str() : "?");
+                        break;
+                    }
+                    s = e + 1;
+                }
             }
             DISPATCH();
         }

@@ -17,6 +17,13 @@ struct HeapObject {
     ClassDef* klass;       // type; null only for arrays of primitives
     uint32_t  gc_flags;    // low bit = mark (for mark-sweep)
     uint32_t  data_words;  // number of int32_t words following this header
+#if UINTPTR_MAX == 0xFFFFFFFFu
+    // wasm32 / other 32-bit targets: the three fields above are 4+4+4=12
+    // bytes. Long/double slots stored as two adjacent Slots assume the
+    // header is 8-byte aligned, and the static_assert in heap.cpp enforces
+    // it. Pad here so sizeof(HeapObject) == 16 on both 32-bit and 64-bit.
+    uint32_t  _pad32;
+#endif
 
     // ── mark bit helpers ────────────────────────────────────────────────────
     bool is_marked() const { return gc_flags & 1u; }

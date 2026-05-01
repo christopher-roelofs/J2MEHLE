@@ -50,7 +50,14 @@ static int phone_keypad_alias(int midp) {
         case -2: return 56;
         case -3: return 52;
         case -4: return 54;
-        case -5: return 53;
+        // FIRE → '5' alias removed: Lemonade Tycoon binds '5' to Quit
+        // (d.a(int) case 53 → state 22), so pressing OK on the overlay
+        // fired both FIRE and Quit and the Quit shortcut won the race.
+        // The arrow aliases are safe because games that accept either
+        // direction-set treat them as the same input; '5' / FIRE is the
+        // common collision because feature-phone keypads put a cursor-
+        // confirm action on both. Games that genuinely need '5' as FIRE
+        // can press the on-screen number 5 button.
         default: return 0;
     }
 }

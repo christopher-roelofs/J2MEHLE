@@ -84,8 +84,18 @@ void JarFile::load(const std::string& path) {
         }
         if (i == 0) break;
     }
-    if (eocd_offset == SIZE_MAX)
+    if (eocd_offset == SIZE_MAX) {
+        // Diagnostic: file_size + last 32 bytes — helps tell "MEMFS gave us
+        // a truncated read" apart from "JAR is genuinely missing EOCD".
+        size_t tail_n = std::min<size_t>(32, file_size);
+        std::fprintf(stderr, "[jar] EOCD scan failed: path=%s size=%zu scan_start=%zu\n",
+                     path.c_str(), file_size, scan_start);
+        std::fprintf(stderr, "[jar] last %zu bytes:", tail_n);
+        for (size_t k = file_size - tail_n; k < file_size; ++k)
+            std::fprintf(stderr, " %02x", buf[k]);
+        std::fprintf(stderr, "\n");
         throw std::runtime_error("No EOCD signature found in: " + path);
+    }
 
     const uint8_t* eocd    = buf + eocd_offset;
     uint16_t entry_count   = read_u16(eocd + 10);
