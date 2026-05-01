@@ -311,6 +311,62 @@ std::vector<Slot> VM::invoke(MethodDef* method, ClassDef* klass,
 
 std::vector<Slot> VM::invoke(MethodDef* method, ClassDef* klass,
                              std::span<const Slot> args) {
+    // Method-invocation tracer. J2ME_TRACE_INVOKE=1 prints every call;
+    // a non-empty value other than "1" treats it as a comma-separated
+    // prefix include list. Each prefix matches against "klass.method<desc>",
+    // so "game" filters by class, "k.a(I)Z" pins exactly one signature, and
+    // "m.a" matches every overload of m.a regardless of descriptor.
+    if (const char* tr = std::getenv("J2ME_TRACE_INVOKE")) {
+        bool emit = true;
+        if (tr[0] != '\0' && std::strcmp(tr, "1") != 0) {
+            emit = false;
+            std::string full = klass->name + "." + method->name + method->descriptor;
+            std::string prefixes = tr;
+            size_t start = 0;
+            while (start < prefixes.size()) {
+                size_t end = prefixes.find(',', start);
+                if (end == std::string::npos) end = prefixes.size();
+                std::string p = prefixes.substr(start, end - start);
+                if (!p.empty() && full.compare(0, p.size(), p) == 0) {
+                    emit = true; break;
+                }
+                start = end + 1;
+            }
+        }
+        if (emit) {
+            std::fprintf(stderr, "[invoke] %s.%s%s\n",
+                         klass->name.c_str(),
+                         method->name.c_str(),
+                         method->descriptor.c_str());
+        }
+    }
+
+    // Targeted arg dump: J2ME_TRACE_ARGS=klass.method<desc>[,...] — prints each
+    // call's int args. For diagnosing scene-transition loops where the *value*
+    // passed matters, not just the call site.
+    if (const char* targ = std::getenv("J2ME_TRACE_ARGS")) {
+        std::string full = klass->name + "." + method->name + method->descriptor;
+        std::string prefixes = targ;
+        size_t start = 0;
+        while (start < prefixes.size()) {
+            size_t end = prefixes.find(',', start);
+            if (end == std::string::npos) end = prefixes.size();
+            std::string p = prefixes.substr(start, end - start);
+            if (!p.empty() && full == p) {
+                std::fprintf(stderr, "[args] %s(", full.c_str());
+                // skip args[0] for non-static (this); print the rest as ints.
+                size_t off = method->is_static() ? 0 : 1;
+                for (size_t i = off; i < args.size(); ++i) {
+                    if (i > off) std::fprintf(stderr, ", ");
+                    std::fprintf(stderr, "%d", args[i].as_int());
+                }
+                std::fprintf(stderr, ")\n");
+                break;
+            }
+            start = end + 1;
+        }
+    }
+
     if (method->is_native()) {
         if (!method->native_impl)
             throw std::runtime_error("Unimplemented native: " +

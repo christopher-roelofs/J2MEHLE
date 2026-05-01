@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <functional>
 #include <stdexcept>
 #include <iostream>
 #include <string>
@@ -1175,6 +1176,8 @@ void VM::exec_frame(Frame& f) {
             auto [klass, fd] = resolve_field(*cf_ptr, bc_u2(code, f.pc));
             f.pc += 2;
             bool wide = fd->is_long() || fd->is_double();
+            int32_t logged_val = 0;
+            ObjRef logged_ref = NULL_REF;
             if (wide) {
                 Slot hi = f.pop(), lo = f.pop();
                 ObjRef ref = f.pop_ref();
@@ -1182,17 +1185,43 @@ void VM::exec_frame(Frame& f) {
                 if (!obj) throw JvmException{NULL_REF, "NullPointerException"};
                 obj->field(fd->slot_index    ) = lo;
                 obj->field(fd->slot_index + 1) = hi;
+                logged_val = lo.as_int(); logged_ref = ref;
             } else {
                 Slot val = f.pop();
                 ObjRef ref = f.pop_ref();
                 auto* obj = m_heap.deref(ref);
                 if (!obj) throw JvmException{NULL_REF, "NullPointerException"};
                 obj->field(fd->slot_index) = val;
+                logged_val = val.as_int(); logged_ref = ref;
+            }
+            bool trace_field = false;
+            if (const char* watch = std::getenv("J2ME_TRACE_FIELD")) {
+                std::string full = klass->name + "." + fd->name;
+                std::string list = watch;
+                size_t s = 0;
+                while (s < list.size()) {
+                    size_t e = list.find(',', s);
+                    if (e == std::string::npos) e = list.size();
+                    if (list.compare(s, e - s, full) == 0) {
+                        trace_field = true;
+                        std::fprintf(stderr, "[putfield] %s[%u] = %d  (in %s.%s@%u)\n",
+                            full.c_str(), (unsigned)logged_ref, logged_val,
+                            f.klass ? f.klass->name.c_str() : "?",
+                            f.method ? f.method->name.c_str() : "?",
+                            (unsigned)op_pc);
+                        break;
+                    }
+                    s = e + 1;
+                }
             }
             uint16_t enc = (uint16_t)fd->slot_index | (wide ? 0x8000u : 0u);
-            code_w[op_pc    ] = PUTFIELD_QUICK;
-            code_w[op_pc + 1] = (uint8_t)(enc >> 8);
-            code_w[op_pc + 2] = (uint8_t)(enc & 0xFF);
+            // Skip the QUICK rewrite when tracing this field, so subsequent
+            // executions still hit the slow path and log.
+            if (!trace_field) {
+                code_w[op_pc    ] = PUTFIELD_QUICK;
+                code_w[op_pc + 1] = (uint8_t)(enc >> 8);
+                code_w[op_pc + 2] = (uint8_t)(enc & 0xFF);
+            }
             DISPATCH();
         }
         L_PUTFIELD_QUICK: {
@@ -1348,7 +1377,6 @@ void VM::exec_frame(Frame& f) {
             uint16_t cp_idx = bc_u2(code, f.pc); f.pc += 2;
             uint8_t  dims   = bc_u1(code, f.pc); f.pc += 1;
             ClassDef* klass = resolve_class(*cf_ptr, cp_idx);
-            // Only handle 2D int arrays (the common case: int[][]).
             // dim_sizes must be destroyed before DISPATCH() — clang disallows
             // indirect goto across a scope with non-trivial destructors.
             ObjRef outer;
@@ -1356,23 +1384,77 @@ void VM::exec_frame(Frame& f) {
                 std::vector<int32_t> dim_sizes(dims);
                 for (int i = dims-1; i >= 0; --i)
                     dim_sizes[i] = f.pop_int();
-                outer = m_heap.alloc_ref_array(dim_sizes[0], klass);
-                if (outer == NULL_REF) throw_oom("OutOfMemoryError: multidim array");
-                if (dims >= 2) {
-                    // Re-deref `outer` AFTER each inner alloc — alloc_prim_array
-                    // appends to the heap's handle table which can reallocate
-                    // its backing vector and invalidate any HeapObject* held
-                    // across the call. Holding outer_obj for the whole loop
-                    // was a use-after-free waiting for a heap-table grow.
-                    for (int32_t i = 0; i < dim_sizes[0]; ++i) {
-                        ObjRef inner = m_heap.alloc_prim_array(
-                            ArrayType::Int, dim_sizes[1],
-                            m_loader.find_or_stub("[I"));
-                        if (inner == NULL_REF) throw_oom("OutOfMemoryError: multidim inner");
-                        auto* outer_obj = m_heap.deref(outer);
-                        outer_obj->array_slots()[i] = Slot::from_ref(inner);
+                // Sims 3 World Adventures' SceneGame.l() builds an int[2][4][2]
+                // via multianewarray with 3 dims. Sub-arrays must be fully
+                // populated to depth N — the previous 2-D-only path left the
+                // 3rd level uninitialised, so the first iastore at depth 3
+                // hit a "phantom int" that we treated as a null array ref,
+                // throwing NPE every frame and trapping the loader scene.
+                //
+                // Resolve once: descend the array-class chain to find the
+                // primitive leaf (or stop if the leaf is a reference type),
+                // collecting per-level ClassDef pointers so each layer has
+                // the right type.
+                std::vector<ClassDef*> level_classes(dims);
+                level_classes[0] = klass;
+                for (int i = 1; i < dims; ++i) {
+                    const std::string& nm = level_classes[i-1]->name;
+                    // strip leading '[' to get next level's class name
+                    if (nm.size() < 2 || nm[0] != '[') {
+                        level_classes[i] = level_classes[i-1];  // shouldn't happen
+                    } else {
+                        level_classes[i] = m_loader.find_or_stub(nm.substr(1));
                     }
                 }
+                // Determine if the LEAF (descriptor of the innermost level
+                // after stripping all '[') is a primitive — if so, the
+                // innermost dimension is alloc_prim_array; otherwise it's
+                // a reference array filled with NULL_REF.
+                ArrayType prim = ArrayType::Int;  // unused unless leaf_is_prim
+                bool leaf_is_prim = false;
+                {
+                    const std::string& leaf = level_classes[dims-1]->name;
+                    // leaf class name like "[I", "[B", or "[Lfoo;"
+                    if (leaf.size() >= 2 && leaf[0] == '[') {
+                        switch (leaf[1]) {
+                            case 'I': prim = ArrayType::Int;     leaf_is_prim = true; break;
+                            case 'B': prim = ArrayType::Byte;    leaf_is_prim = true; break;
+                            case 'S': prim = ArrayType::Short;   leaf_is_prim = true; break;
+                            case 'C': prim = ArrayType::Char;    leaf_is_prim = true; break;
+                            case 'Z': prim = ArrayType::Boolean; leaf_is_prim = true; break;
+                            case 'J': prim = ArrayType::Long;    leaf_is_prim = true; break;
+                            case 'F': prim = ArrayType::Float;   leaf_is_prim = true; break;
+                            case 'D': prim = ArrayType::Double;  leaf_is_prim = true; break;
+                            default: leaf_is_prim = false; break;
+                        }
+                    }
+                }
+                // Recursive lambda: build level `lvl`, returning its ObjRef.
+                // Re-deref parents AFTER each child alloc — heap handle table
+                // can reallocate and invalidate held HeapObject* pointers.
+                std::function<ObjRef(int)> build = [&](int lvl) -> ObjRef {
+                    int32_t sz = dim_sizes[lvl];
+                    if (lvl == dims - 1) {
+                        // Innermost level: the primitive (or ref) leaf.
+                        if (leaf_is_prim) {
+                            ObjRef r = m_heap.alloc_prim_array(prim, sz, level_classes[lvl]);
+                            if (r == NULL_REF) throw_oom("OutOfMemoryError: multidim leaf");
+                            return r;
+                        }
+                        ObjRef r = m_heap.alloc_ref_array(sz, level_classes[lvl]);
+                        if (r == NULL_REF) throw_oom("OutOfMemoryError: multidim leaf");
+                        return r;
+                    }
+                    ObjRef self = m_heap.alloc_ref_array(sz, level_classes[lvl]);
+                    if (self == NULL_REF) throw_oom("OutOfMemoryError: multidim outer");
+                    for (int32_t i = 0; i < sz; ++i) {
+                        ObjRef child = build(lvl + 1);
+                        auto* self_obj = m_heap.deref(self);
+                        self_obj->array_slots()[i] = Slot::from_ref(child);
+                    }
+                    return self;
+                };
+                outer = build(0);
             }
             f.push_ref(outer);
             DISPATCH();
