@@ -28,6 +28,65 @@ namespace Key {
     constexpr int GAME_D= 1 << 12;  // 0x1000
 }
 
+// Per-game phone profile. Set from main.cpp after GameConfig::load().
+// Values: "default", "nokia", "sony-ericsson", "samsung", "motorola",
+// "midp1". Drives the SDL→MIDP key-code mapping below and the value
+// natives.cpp returns for System.getProperty("microedition.platform").
+std::string g_phone_type = "default";
+
+// Phone-keypad digit alias for a MIDP direction code, or 0 if there is no
+// natural mapping. Many feature-phone games (e.g. Final Fantasy on Sony
+// Ericsson) hardcode digit codes into their key tables and never look at the
+// MIDP standard codes (-1..-5). Emitting both lets the d-pad drive those
+// games without forcing the user onto the numpad.
+//   UP    (-1) → '2' (50)
+//   DOWN  (-2) → '8' (56)
+//   LEFT  (-3) → '4' (52)
+//   RIGHT (-4) → '6' (54)
+//   FIRE  (-5) → '5' (53)
+static int phone_keypad_alias(int midp) {
+    switch (midp) {
+        case -1: return 50;
+        case -2: return 56;
+        case -3: return 52;
+        case -4: return 54;
+        case -5: return 53;
+        default: return 0;
+    }
+}
+
+// Vendor-specific code for the same direction / softkey. Returns 0 if
+// the active phone profile doesn't override the standard code.
+//
+//   Sony Ericsson: codes we've observed in shipped SE titles (Final
+//   Fantasy v100's key table) — 1=LEFT, 2=UP, 5=DOWN, 6=RIGHT, plus
+//   ASCII 'q'/'p' for the soft keys (the "Back - P" prompt FF draws
+//   over the right softkey area is the giveaway).
+//
+// Other vendors don't have a single dominant non-MIDP convention worth
+// burning into the runtime; their tables stay empty here. The phone
+// profile still affects the microedition.platform string, which is
+// usually enough to unblock vendor-detect paths.
+static int vendor_key_alias(int midp) {
+    if (g_phone_type == "sony-ericsson") {
+        // Codes verified from Final Fantasy v100's bytecode-level
+        // direction tests in m.java: g.a(131076L, ...) (UP) checks bit
+        // 17 (aW[17]={1}), DOWN bit 18 (aW[18]={6}), LEFT bit 15
+        // (aW[15]={2}), RIGHT bit 16 (aW[16]={5}). Soft keys come from
+        // aW[12]={33,'q'} and aW[13]={46,'o'}.
+        switch (midp) {
+            case -1: return 1;     // UP
+            case -2: return 6;     // DOWN
+            case -3: return 2;     // LEFT
+            case -4: return 5;     // RIGHT
+            case -6: return 'q';   // SOFT_LEFT
+            case -7: return 'o';   // SOFT_RIGHT
+            default: return 0;
+        }
+    }
+    return 0;
+}
+
 // ─── Singleton ────────────────────────────────────────────────────────────────
 
 Display& Display::instance() {
@@ -46,7 +105,7 @@ void Display::open(int w, int h, const std::string& title) {
     // Configure the overlay based on the game's logical size and the user
     // preference in J2ME_OVERLAY_PLACEMENT / _LAYOUT env vars.
     //   J2ME_OVERLAY_PLACEMENT = "below" (default) | "overlay" | "off"
-    //   J2ME_OVERLAY_LAYOUT    = "minimal" (default) | "numpad"
+    //   J2ME_OVERLAY_LAYOUT    = "default" | "numpad"
     OverlayPlacement placement = OverlayPlacement::Below;
     bool overlay_enabled = true;
     if (const char* p = std::getenv("J2ME_OVERLAY_PLACEMENT")) {
@@ -59,7 +118,11 @@ void Display::open(int w, int h, const std::string& title) {
         if (std::strcmp(l, "numpad") == 0)
             m_overlay.set_layout(OverlayLayout::Numpad);
     }
-    m_overlay.set_visible(overlay_enabled);
+    // Only force-hide here when J2ME_OVERLAY_PLACEMENT=off was set
+    // explicitly. The "show on launch" preference from config.json is
+    // already applied by configure() via prefer_visible(); calling
+    // set_visible(true) here would stomp it.
+    if (!overlay_enabled) m_overlay.set_visible(false);
     const int overlay_strip = m_overlay.strip_height();
     const int total_h       = h + overlay_strip;
 
@@ -357,10 +420,38 @@ bool Display::flush() {
                     // sees two keyPresseds + matching two keyReleaseds on
                     // lift + the GameCanvas state mask has both bits set
                     // while held. Mirrors j2me-loader's DualKey.
-                    for (int code : *h.codes) {
+                    //
+                    // For direction/FIRE codes we also enqueue the phone
+                    // keypad digit alias (2/4/6/8/5) and any vendor-
+                    // specific alias driven by the per-game phone_type
+                    // (SE d-pad codes, etc.) so feature-phone games that
+                    // ignore MIDP -1..-5 still see their input.
+                    extern bool g_softkeys_swap;
+                    for (int raw : *h.codes) {
+                        int code = raw;
                         if (code == 0) continue;
-                        m_pending_keys.push_back(code);
-                        m_overlay_held.insert(code);
+                        // Per-game softkey swap: Anno 1503 expects LEFT
+                        // soft to deliver -7 and RIGHT soft to deliver -6,
+                        // backwards from every other Nokia title we've
+                        // seen. The flag flips both buttons consistently.
+                        if (g_softkeys_swap) {
+                            if (code == -6) code = -7;
+                            else if (code == -7) code = -6;
+                        }
+                        int va = vendor_key_alias(code);
+                        if (va) {
+                            // Vendor alias replaces the MIDP code (see
+                            // enqueue_key for the FF aX-sentinel rationale).
+                            m_pending_keys.push_back(va);
+                            m_overlay_held.insert(va);
+                        } else {
+                            m_pending_keys.push_back(code);
+                            m_overlay_held.insert(code);
+                            if (int alias = phone_keypad_alias(code)) {
+                                m_pending_keys.push_back(alias);
+                                m_overlay_held.insert(alias);
+                            }
+                        }
                     }
                 } else if (h.kind == OverlayHit::ToggleVisible) {
                     m_overlay.toggle_visible();
@@ -510,15 +601,25 @@ bool Display::flush() {
 static int g_softkey_left  = -6;
 static int g_softkey_right = -7;
 static bool g_softkeys_inited = false;
+// Set from main.cpp after the per-game config loads. When true, the
+// LEFT-soft button delivers -7 and RIGHT-soft delivers -6 — fixes Anno
+// 1503's swapped-softkey expectation without affecting other games.
+bool g_softkeys_swap = false;
 static void init_softkeys() {
     if (g_softkeys_inited) return;
     g_softkeys_inited = true;
     const char* env = std::getenv("J2ME_SOFTKEYS");
-    if (!env) return;
-    int l = 0, r = 0;
-    if (sscanf(env, "%d,%d", &l, &r) == 2) {
-        g_softkey_left = l;
-        g_softkey_right = r;
+    if (env) {
+        int l = 0, r = 0;
+        if (sscanf(env, "%d,%d", &l, &r) == 2) {
+            g_softkey_left = l;
+            g_softkey_right = r;
+            return;  // env wins over per-game flag
+        }
+    }
+    if (g_softkeys_swap) {
+        g_softkey_left  = -7;
+        g_softkey_right = -6;
     }
 }
 
@@ -553,8 +654,23 @@ void Display::enqueue_key(SDL_Keycode sym) {
                 midp = static_cast<int>(sym - SDLK_KP_0 + SDLK_0);
             break;
     }
-    if (midp != 0)
-        m_pending_keys.push_back(midp);
+    if (midp != 0) {
+        // Vendor alias when the per-game phone profile overrides the
+        // MIDP-standard code (e.g. SE d-pad emits 1/2/5/6). When one is
+        // present, we *replace* the MIDP code rather than emit both —
+        // some games (Final Fantasy) treat MIDP -1 as a sentinel "no
+        // key released" value, so an MIDP-coded release would be
+        // silently dropped and the held bit would never clear,
+        // causing menus to auto-repeat indefinitely.
+        int va = vendor_key_alias(midp);
+        if (va) {
+            m_pending_keys.push_back(va);
+        } else {
+            m_pending_keys.push_back(midp);
+            if (int alias = phone_keypad_alias(midp))
+                m_pending_keys.push_back(alias);
+        }
+    }
 }
 
 void Display::enqueue_release(SDL_Keycode sym) {
@@ -590,12 +706,22 @@ void Display::enqueue_release(SDL_Keycode sym) {
         // If the matching press hasn't been delivered yet (still in the
         // pending queue this same flush), defer the release one frame so
         // held-mask polling code sees the bit for at least one tick.
-        bool press_pending = false;
-        for (int code : m_pending_keys) {
-            if (code == midp) { press_pending = true; break; }
+        auto enqueue_one = [&](int code) {
+            bool press_pending = false;
+            for (int c : m_pending_keys) {
+                if (c == code) { press_pending = true; break; }
+            }
+            if (press_pending) m_deferred_releases.push_back(code);
+            else               m_pending_releases.push_back(code);
+        };
+        int va = vendor_key_alias(midp);
+        if (va) {
+            enqueue_one(va);
+        } else {
+            enqueue_one(midp);
+            if (int alias = phone_keypad_alias(midp))
+                enqueue_one(alias);
         }
-        if (press_pending) m_deferred_releases.push_back(midp);
-        else               m_pending_releases.push_back(midp);
     }
 }
 

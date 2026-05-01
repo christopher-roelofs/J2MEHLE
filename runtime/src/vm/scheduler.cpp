@@ -270,8 +270,34 @@ JavaThread* Scheduler::pick_next() {
             thr->wake_at_ms = 0;
         }
     }
-    for (auto& thr : m_threads) {
-        if (thr->state == JavaThread::State::Ready) return thr.get();
+    // Round-robin starting one past the previous pick so every Ready thread
+    // gets a turn. Without this, the always-first main thread starved newly-
+    // spawned workers: Age of Heroes' loader spins on Thread.yield() waiting
+    // for a worker to flip a flag, so always picking main meant the worker
+    // never ran.
+    size_t n = m_threads.size();
+    if (n == 0) return nullptr;
+    for (size_t i = 0; i < n; ++i) {
+        size_t idx = (m_rr_cursor + 1 + i) % n;
+        if (m_threads[idx]->state == JavaThread::State::Ready) {
+            m_rr_cursor = idx;
+            if (std::getenv("J2ME_TRACE_SCHED")) {
+                static uint64_t hits = 0;
+                if (++hits <= 20)
+                    fprintf(stderr, "[sched] pick idx=%zu java_ref=%d (n=%zu)\n",
+                            idx, m_threads[idx]->java_ref, n);
+            }
+            return m_threads[idx].get();
+        }
+    }
+    if (std::getenv("J2ME_TRACE_SCHED")) {
+        static uint64_t empties = 0;
+        if (++empties <= 20) {
+            fprintf(stderr, "[sched] pick: nothing Ready (n=%zu) [", n);
+            for (auto& thr : m_threads)
+                fprintf(stderr, " %d:%d", thr->java_ref, (int)thr->state);
+            fprintf(stderr, " ]\n");
+        }
     }
     return nullptr;
 }

@@ -141,6 +141,7 @@ private:
 
     std::vector<std::unique_ptr<JavaThread>> m_threads;
     JavaThread* m_current = nullptr;
+    size_t      m_rr_cursor = (size_t)-1;  // round-robin pick_next index
 #ifdef __EMSCRIPTEN__
     emscripten_fiber_t m_scheduler_ctx{};
     std::vector<uint8_t> m_scheduler_asyncify_stack;

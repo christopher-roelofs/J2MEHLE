@@ -34,6 +34,10 @@ GameConfig GameConfig::load(const std::string& jar_stem) {
         cfg.resolution     = j.value("resolution",     cfg.resolution);
         cfg.keypad_layout  = j.value("keypad_layout",  cfg.keypad_layout);
         cfg.keypad_visible = j.value("keypad_visible", cfg.keypad_visible);
+        cfg.transparent_color_key = j.value("transparent_color_key",
+                                            cfg.transparent_color_key);
+        cfg.phone_type    = j.value("phone_type",    cfg.phone_type);
+        cfg.softkey_swap  = j.value("softkey_swap",  cfg.softkey_swap);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[config] %s: %s (using defaults)\n",
                      path.c_str(), e.what());
@@ -49,6 +53,9 @@ bool GameConfig::save(const std::string& jar_stem) const {
     j["resolution"]     = resolution;
     j["keypad_layout"]  = keypad_layout;
     j["keypad_visible"] = keypad_visible;
+    j["transparent_color_key"] = transparent_color_key;
+    j["phone_type"]            = phone_type;
+    j["softkey_swap"]          = softkey_swap;
     std::ofstream f(path);
     if (!f) return false;
     f << j.dump(2) << "\n";

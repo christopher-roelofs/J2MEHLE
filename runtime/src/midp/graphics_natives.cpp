@@ -20,11 +20,17 @@
 extern std::unordered_map<ObjRef, ObjRef> g_command_listeners;
 
 // Commands added to each Displayable (first=left soft key, rest=right soft key menu)
-static std::unordered_map<ObjRef, std::vector<ObjRef>> g_commands;
+// Non-static so the List renderer in natives.cpp can read every command on
+// the displayable (label, type, priority). Reading directly off
+// Displayable.addCommand state lets us do PhoneME-style softbar layout
+// without duplicating Command tracking on ListData.
+std::unordered_map<ObjRef, std::vector<ObjRef>> g_commands;
 
 // Per-Command metadata, populated from the (String, int, int) ctor.
 struct CommandInfo { ObjRef label = NULL_REF; int type = 0; int priority = 0; };
-static std::unordered_map<ObjRef, CommandInfo> g_command_info;
+// Same rationale as g_commands above — readable from natives.cpp's List
+// renderer to fetch each Command's label/type for softbar layout.
+std::unordered_map<ObjRef, CommandInfo> g_command_info;
 
 static std::unordered_map<ObjRef, SDL_Surface*> g_images;   // Image ref → surface
 static std::unordered_map<ObjRef, uint32_t>     g_colors;   // Graphics ref → current color (ARGB)
@@ -114,6 +120,7 @@ static bool has_cjk(const std::string& utf8) {
 }
 
 extern int g_screen_w, g_screen_h;
+extern int g_transparent_color_key;
 static int midp_size_to_px(int midp_size) {
     // Pick font pixel sizes based on minimum screen dimension, matching
     // freej2me-plus's PlatformFont.fontSizes table. Bucket is the smaller of
@@ -819,6 +826,23 @@ static SDL_Surface* load_png_from_bytes(const uint8_t* data, size_t len) {
             for (int i = 0; i < count; i++)
                 px[i] |= 0xFF000000u;
         }
+
+        // Magic-pink fallback: many Nokia-S40 / Gameloft titles ship PNGs
+        // whose paletted tRNS chunk libpng rejects as malformed (we see
+        // "libpng warning: tRNS: invalid" at decode time). Without the
+        // tRNS, the loader returns a fully-opaque surface and the
+        // intended-transparent regions render as solid magenta.
+        //
+        // Driven by GameConfig.transparent_color_key (0xRRGGBB, alpha
+        // implicit 0xFF). Default 0xFF00FF; per-game config can change
+        // it or set to -1 to disable for games whose art uses that
+        // colour as legitimate opaque pixels.
+        if (g_transparent_color_key >= 0) {
+            uint32_t key = 0xFF000000u | (uint32_t)(g_transparent_color_key & 0x00FFFFFFu);
+            for (int i = 0; i < count; i++) {
+                if (px[i] == key) px[i] = 0x00000000u;
+            }
+        }
     }
     SDL_SetSurfaceBlendMode(converted, SDL_BLENDMODE_BLEND);
     return converted;
@@ -830,6 +854,11 @@ int  g_screen_w = 240;
 int  g_screen_h = 320;
 bool g_screen_explicit = false;  // user passed WxH on command line
 bool g_auto_res = false;         // user passed --auto-res
+
+// Per-game transparent-colour-key override for the PNG decoder fallback
+// (see the magic-pink sweep in load_png_arg below). Set from main.cpp
+// after GameConfig::load(). Default 0xFF00FF (magic pink); -1 disables.
+int g_transparent_color_key = 0xFF00FF;
 
 // ─── Auto-detect screen resolution ───────────────────────────────────────────
 // J2ME has no standard manifest field for target screen size, but several
@@ -1883,8 +1912,19 @@ void register_graphics_natives(VM& vm, const JarFile& jar) {
             Slot* elems = arr->array_slots();
             for (int32_t i = 0; i < std::min(w * h, len); ++i) {
                 uint32_t pixel = static_cast<uint32_t>(elems[i].as_int());
-                if (!processAlpha)
-                    pixel |= 0xFF000000u;  // force fully opaque
+                if (!processAlpha) {
+                    // Magic-pink convention: many Gameloft / Nokia-S40
+                    // titles store sprites as RGB int[] with 0xFF00FF
+                    // marking transparent pixels, then call
+                    // createRGBImage(arr, w, h, false). Real phone
+                    // implementations honoured the sentinel; without it
+                    // the pink leaks through as opaque magenta on logos
+                    // and HUD buttons. Anything else stays fully opaque.
+                    if ((pixel & 0x00FFFFFFu) == 0x00FF00FFu)
+                        pixel = 0;
+                    else
+                        pixel |= 0xFF000000u;
+                }
                 dst[i] = pixel;
             }
             SDL_UnlockSurface(surf);
@@ -2369,9 +2409,14 @@ void register_graphics_natives(VM& vm, const JarFile& jar) {
                                   {Slot::from_ref(info->task_ref)});
                     } catch (const QuitRequest&) { throw; }
                     catch (...) { break; }
-                    SDL_Delay((uint32_t)std::min(info->period_ms, int64_t(50)));
                     if (!Display::instance().flush())
                         throw QuitRequest{};
+                    // Sleep cooperatively — go through the scheduler so other
+                    // green threads (e.g. the level-loader thread Duke spawns
+                    // every time q.a() is called) actually get to run.
+                    // SDL_Delay would block the OS thread and starve them.
+                    v2.scheduler.sleep_current(
+                        (uint64_t)std::max<int64_t>(1, info->period_ms));
                 }
             });
     }
@@ -2519,6 +2564,8 @@ void register_graphics_natives(VM& vm, const JarFile& jar) {
                 return;
             }
 
+            fprintf(stderr, "[thread] start: klass=%s\n",
+                    runnable_obj->klass->name.c_str());
             // Spawn a new green thread; it becomes Ready and runs when the
             // current thread next yields (sleep/wait).
             v.start_thread(thread_ref, runnable_ref, run, runnable_obj->klass);
@@ -3882,12 +3929,11 @@ void register_graphics_natives(VM& vm, const JarFile& jar) {
     // — Sprite source images, command labels, timer task refs, etc. —
     // get marked too so the dependency graph stays intact.
     //
-    // Captures are references to file-scope and function-local statics
-    // declared above; both have program lifetime, so the lambda outlives
-    // this function safely.
+    // File-scope and function-local statics referenced inside the lambda
+    // are accessible without an explicit capture (NDK 27 / clang 18 rejects
+    // capturing non-automatic-storage variables, which is the standard).
     vm.heap().register_root_source(
-        [&g_timers, &g_sprites, &g_tiled, &g_lms, &g_dg_wrap]
-        (const Heap::MarkFn& mark) {
+        [](const Heap::MarkFn& mark) {
             // File-scope maps: command tables, image/font/graphics state.
             for (auto& kv : g_command_listeners) { mark(kv.first); mark(kv.second); }
             for (auto& kv : g_commands)          { mark(kv.first);

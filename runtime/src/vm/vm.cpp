@@ -405,7 +405,29 @@ std::vector<Slot> VM::invoke(MethodDef* method, ClassDef* klass,
     Frame completed = std::move(stk.back());
     stk.pop_back();
 
-    return slots_from_frame(completed, method);
+    auto result = slots_from_frame(completed, method);
+    // Optional: dump return value (int/long only) for matching prefixes.
+    // Useful when the value depends on game data and you want to see what
+    // came back from a getter. Format: J2ME_TRACE_RET='klass.method...'
+    if (const char* tr = std::getenv("J2ME_TRACE_RET")) {
+        if (!result.empty()) {
+            std::string full = klass->name + "." + method->name + method->descriptor;
+            std::string prefixes = tr;
+            size_t s = 0;
+            while (s < prefixes.size()) {
+                size_t e = prefixes.find(',', s);
+                if (e == std::string::npos) e = prefixes.size();
+                std::string p = prefixes.substr(s, e - s);
+                if (!p.empty() && full.compare(0, p.size(), p) == 0) {
+                    std::fprintf(stderr, "[ret] %s -> %d\n",
+                                 full.c_str(), result[0].as_int());
+                    break;
+                }
+                s = e + 1;
+            }
+        }
+    }
+    return result;
 }
 
 // ─── set_static ──────────────────────────────────────────────────────────────
@@ -454,6 +476,28 @@ void VM::run(const std::string& midlet_class) {
         fprintf(stderr, "[survey] startApp-entered round=0\n");
         invoke(startApp, klass, std::vector<Slot>{Slot::from_ref(midlet_obj)});
         fprintf(stderr, "[survey] startApp-returned round=0\n");
+
+        // Stay alive as the system event-pump thread. Real J2ME AMS keeps
+        // the MIDlet running after startApp returns so Form/Alert menus
+        // driven by CommandListener (Anno 1503's title screen) still get
+        // events even when the game's worker thread has exited. Calling
+        // Thread.yield() in a loop reuses our existing yield native which
+        // cooperatively swaps to other Ready threads, pumps SDL, dispatches
+        // keyPressed/pointerPressed to the current Displayable, and throws
+        // QuitRequest on SDL_QUIT — all the lifecycle handling we need.
+        ClassDef* thread_klass = m_loader.find_or_stub("java/lang/Thread");
+        MethodDef* yield_m = thread_klass
+            ? thread_klass->find_method("yield", "()V") : nullptr;
+        fprintf(stderr, "[bootstrap] event-pump: thread_klass=%p yield_m=%p\n",
+                (void*)thread_klass, (void*)yield_m);
+        if (yield_m) {
+            while (true) {
+                invoke(yield_m, thread_klass, std::vector<Slot>{});
+                scheduler.sleep_current(15);
+            }
+        } else {
+            fprintf(stderr, "[bootstrap] no Thread.yield — exiting\n");
+        }
     });
 
     scheduler.run_to_completion();

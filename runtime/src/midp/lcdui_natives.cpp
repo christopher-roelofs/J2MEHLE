@@ -291,9 +291,15 @@ void register_lcdui_natives(VM& vm) {
             cs.selected[0] = true;
     };
 
+    // List is technically a Choice subclass, but our setCurrent path in
+    // natives.cpp implements an interactive menu loop on top of g_lists.
+    // Registering List here would override List.<init> with a Choice impl
+    // that populates ChoiceState instead of g_lists — Display.setCurrent
+    // then can't find the list and falls through to the Canvas path with
+    // no input handling, leaving Anno 1503's menu unresponsive. ChoiceGroup
+    // (Form items with checkbox semantics) keeps the Choice-shape natives.
     for (const char* k : {
         "javax/microedition/lcdui/ChoiceGroup",
-        "javax/microedition/lcdui/List",  // List is also a Choice
     }) {
         vm.register_native(k, "<init>",
             "(Ljava/lang/String;I)V",
@@ -663,11 +669,13 @@ void register_lcdui_natives(VM& vm) {
     // ~1100 JARs each — duplicate so the scanner and early-bound bytecode see
     // them on the exact class. Use a for-loop pattern (the scanner detects
     // these and expands to one row per class).
+    // List is excluded — natives.cpp owns its setCommandListener and
+    // addCommand so the interactive list loop in setCurrent can read the
+    // listener and the SELECT command directly off ListData.
     for (const char* klass : {
         "javax/microedition/lcdui/Form",
         "javax/microedition/lcdui/Alert",
         "javax/microedition/lcdui/TextBox",
-        "javax/microedition/lcdui/List",
     }) {
         vm.register_native(klass,
             "setCommandListener", "(Ljavax/microedition/lcdui/CommandListener;)V",
@@ -793,11 +801,12 @@ void register_lcdui_natives(VM& vm) {
     }
 
     // ── GC root source ───────────────────────────────────────────────────────
-    // Mark every key + ObjRef value held by the LCDUI native maps. Lambda
-    // captures function-local statics (g_choices, g_gauges, g_date_fields)
-    // by reference; their addresses are stable for the program lifetime.
+    // Mark every key + ObjRef value held by the LCDUI native maps. The
+    // function-local statics (g_choices, g_gauges, g_date_fields) are
+    // accessible without an explicit capture; NDK 27 clang refuses to
+    // capture variables with non-automatic storage duration.
     vm.heap().register_root_source(
-        [&g_choices, &g_gauges, &g_date_fields](const Heap::MarkFn& mark) {
+        [](const Heap::MarkFn& mark) {
             for (auto& kv : g_items) {
                 mark(kv.first);
                 mark(kv.second.label);

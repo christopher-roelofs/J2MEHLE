@@ -10,6 +10,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <thread>
 #include <unordered_map>
 
@@ -17,12 +18,115 @@
 #include <SDL_mixer.h>
 #include <SDL_ttf.h>
 #include "backend/display.hpp"
+#include "midp/audio_eas.hpp"
 
 namespace fs = std::filesystem;
 
 // Defined in graphics_natives.cpp
 extern int g_screen_w, g_screen_h;
 TTF_Font* get_ttf_font(int px_size, bool bold, bool mono = false);  // defined in graphics_natives.cpp
+
+// ── Sonivox EAS music hook (file scope so it can be a C callback) ───────────
+// SDL_mixer's bundled Timidity ignores `soundfont` directives and only plays
+// from old-style .pat patches, so MIDI through Mix_LoadMUS_RW is silent on
+// stock builds (Android, anywhere without system patches). We route MIDI
+// through Sonivox EAS — already linked into the binary — and feed its PCM
+// into SDL_mixer's music slot via Mix_HookMusic. WAV/MP3/OGG still go through
+// Mix_LoadMUS_RW / Mix_LoadWAV_RW unchanged.
+namespace {
+
+struct EasMusicState {
+    std::vector<uint8_t> bytes;          // copy kept alive for re-open on loop
+    std::unique_ptr<eas::Stream> stream;
+    SDL_AudioStream* resampler = nullptr; // EAS rate → mixer rate
+    int loops_remaining = 0;             // -1 = forever
+    bool eos = false;
+};
+
+std::unique_ptr<EasMusicState> g_eas_music;
+int g_eas_mixer_rate = 48000;
+int g_eas_mixer_channels = 2;
+
+void eas_music_hook(void* /*udata*/, Uint8* out, int out_len) {
+    std::memset(out, 0, out_len);
+    EasMusicState* st = g_eas_music.get();
+    if (!st || !st->stream || !st->resampler || st->eos) return;
+
+    const int eas_chans = eas::channels();
+    int got = 0;
+    while (got < out_len) {
+        int avail = SDL_AudioStreamAvailable(st->resampler);
+        if (avail > 0) {
+            int n = SDL_AudioStreamGet(st->resampler, out + got, out_len - got);
+            if (n > 0) { got += n; continue; }
+            if (n < 0) return;
+        }
+        int16_t tmp[2048];
+        int eas_frames = (int)(sizeof(tmp) / sizeof(int16_t) / eas_chans);
+        int rendered = st->stream->render(tmp, eas_frames);
+        if (rendered <= 0) {
+            if (st->loops_remaining != 0) {
+                if (st->loops_remaining > 0) --st->loops_remaining;
+                auto fresh = std::make_unique<eas::Stream>();
+                if (!fresh->open(st->bytes.data(), st->bytes.size())) {
+                    st->eos = true;
+                    SDL_AudioStreamFlush(st->resampler);
+                    return;
+                }
+                st->stream = std::move(fresh);
+                continue;
+            }
+            st->eos = true;
+            SDL_AudioStreamFlush(st->resampler);
+            if (SDL_AudioStreamAvailable(st->resampler) > 0) continue;
+            return;
+        }
+        SDL_AudioStreamPut(st->resampler, tmp,
+                           rendered * eas_chans * (int)sizeof(int16_t));
+    }
+
+    // Mix_HookMusic bypasses Mix_VolumeMusic — apply it ourselves so the MMAPI
+    // VolumeControl natives keep behaving like the SDL_mixer path.
+    int vol = Mix_VolumeMusic(-1);
+    if (vol < MIX_MAX_VOLUME) {
+        int16_t* s = reinterpret_cast<int16_t*>(out);
+        int n = out_len / (int)sizeof(int16_t);
+        for (int i = 0; i < n; ++i) s[i] = (int16_t)((int)s[i] * vol / MIX_MAX_VOLUME);
+    }
+}
+
+void eas_music_stop() {
+    if (!g_eas_music) return;
+    Mix_HookMusic(nullptr, nullptr);
+    if (g_eas_music->resampler) SDL_FreeAudioStream(g_eas_music->resampler);
+    g_eas_music.reset();
+}
+
+bool eas_music_start(const std::vector<uint8_t>& bytes, int loops) {
+    if (!eas::init()) return false;
+    eas_music_stop();
+    auto st = std::make_unique<EasMusicState>();
+    st->bytes = bytes;
+    st->stream = std::make_unique<eas::Stream>();
+    if (!st->stream->open(st->bytes.data(), st->bytes.size())) {
+        fprintf(stderr, "[audio] EAS open failed\n");
+        return false;
+    }
+    st->resampler = SDL_NewAudioStream(
+        AUDIO_S16SYS, (Uint8)eas::channels(),       eas::sample_rate(),
+        AUDIO_S16SYS, (Uint8)g_eas_mixer_channels,  g_eas_mixer_rate);
+    if (!st->resampler) {
+        fprintf(stderr, "[audio] SDL_NewAudioStream failed: %s\n", SDL_GetError());
+        return false;
+    }
+    st->loops_remaining = loops;  // -1 = forever, otherwise extra loops
+    g_eas_music = std::move(st);
+    Mix_HaltMusic();              // clear any prior Mix_PlayMusic state
+    Mix_HookMusic(eas_music_hook, nullptr);
+    return true;
+}
+
+}  // namespace
 
 // ─── UTF-8 ↔ character-index helpers ─────────────────────────────────────────
 // Java strings are UTF-16 character-indexed.  We store UTF-8 internally, so we
@@ -143,11 +247,22 @@ static std::unordered_map<ClassDef*, ObjRef>           g_class_objects;
 // Command listener storage (for all Displayables including List)
 std::unordered_map<ObjRef, ObjRef> g_command_listeners;
 
-// MIDP List UI: stores items for List Displayables
+// Shared with graphics_natives.cpp: every Command added via
+// Displayable.addCommand, plus per-Command label/type/priority. The List
+// renderer reads both to lay out its softbar (BACK→left, OK→right).
+struct CommandInfo { ObjRef label = NULL_REF; int type = 0; int priority = 0; };
+extern std::unordered_map<ObjRef, std::vector<ObjRef>> g_commands;
+extern std::unordered_map<ObjRef, CommandInfo>         g_command_info;
+
+// MIDP List UI: stores items for List Displayables. Each row holds both the
+// original String ObjRef (so getString() returns the SAME ref the caller
+// appended — Anno 1503's commandAction does `getString(i) == cmd.getLabel()`
+// identity comparison) and a UTF-8 cache for the renderer.
+struct ListItem { ObjRef ref = NULL_REF; std::string text; };
 struct ListData {
     std::string title;
     int type = 0;  // IMPLICIT=3, EXCLUSIVE=1, MULTIPLE=2
-    std::vector<std::string> items;
+    std::vector<ListItem> items;
     int selected = 0;
     ObjRef command_listener = NULL_REF;
     ObjRef select_command = NULL_REF;
@@ -738,9 +853,17 @@ void register_natives(VM& vm, const JarFile& jar) {
     vm.register_native("java/io/DataInputStream", "readFully", "([B)V",
         [](VM& v, Frame&, std::span<Slot> args) {
             auto it = g_streams.find(args[0].as_ref());
+            // No backing stream: typically the game wrapped a null
+            // InputStream (e.g. getResourceAsStream returned null for a
+            // missing JAR resource). Per spec readFully on a closed stream
+            // throws IOException — EOFException is its subclass and is
+            // what we already throw on the empty-tail case below, so we
+            // raise it here too for consistency.
+            if (it == g_streams.end())
+                throw JvmException{NULL_REF, "EOFException"};
             ObjRef buf = args[1].as_ref();
             HeapObject* arr = v.heap().deref(buf);
-            if (!it->second.data.size() || !arr) return;
+            if (!arr) return;
             StreamEntry& s = it->second;
             int32_t len = arr->array_length();
             if (s.pos + len > (int32_t)s.data.size())
@@ -752,6 +875,8 @@ void register_natives(VM& vm, const JarFile& jar) {
     vm.register_native("java/io/DataInputStream", "readFully", "([BII)V",
         [](VM& v, Frame&, std::span<Slot> args) {
             auto it = g_streams.find(args[0].as_ref());
+            if (it == g_streams.end())
+                throw JvmException{NULL_REF, "EOFException"};
             ObjRef buf = args[1].as_ref();
             int32_t off = args[2].as_int(), len = args[3].as_int();
             HeapObject* arr = v.heap().deref(buf);
@@ -1365,9 +1490,20 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
         "(Ljava/lang/String;)Ljava/lang/String;",
         [](VM& v, Frame& f, std::span<Slot> args) {
             std::string key = v.string_value(args[0].as_ref());
-            // Return sensible values for common J2ME properties
             std::string val;
-            if (key == "microedition.platform") val = "j2me-runtime";
+            if (key == "microedition.platform") {
+                // Vendor profile drives the platform string the game
+                // queries to detect what phone it's on. Strings here
+                // mirror what real handsets reported and what
+                // freej2me-plus emits per phone-type.
+                extern std::string g_phone_type;
+                if (g_phone_type == "nokia")              val = "Nokia/N95";
+                else if (g_phone_type == "sony-ericsson") val = "SonyEricsson/K700i";
+                else if (g_phone_type == "samsung")       val = "Samsung/SGH-D900";
+                else if (g_phone_type == "motorola")      val = "Motorola/RAZR";
+                else if (g_phone_type == "midp1")         val = "MIDP/1.0";
+                else                                      val = "j2me-runtime";
+            }
             else if (key == "microedition.encoding") val = "UTF-8";
             else if (key == "microedition.configuration") val = "CLDC-1.1";
             else if (key == "microedition.profiles") val = "MIDP-2.0";
@@ -1635,6 +1771,26 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
             f.push_ref(self);
         });
 
+    // Single-char delete. Without this, games that strip a buffer one char
+    // at a time in a loop (`while (buf.length() > 0) buf.deleteCharAt(0)`)
+    // never make progress and hang. Orcs and Elves locks up at the start
+    // menu without it.
+    vm.register_native("java/lang/StringBuffer", "deleteCharAt",
+        "(I)Ljava/lang/StringBuffer;",
+        [](VM&, Frame& f, std::span<Slot> args) {
+            ObjRef self = args[0].as_ref();
+            int32_t idx = args[1].as_int();
+            auto it = g_string_buffers.find(self);
+            if (it != g_string_buffers.end()) {
+                auto& s = it->second;
+                size_t byte_off = utf8_char_to_byte(s, idx);
+                size_t next     = utf8_char_to_byte(s, idx + 1);
+                if (byte_off < s.size() && next <= s.size() && byte_off < next)
+                    s.erase(byte_off, next - byte_off);
+            }
+            f.push_ref(self);
+        });
+
     vm.register_native("java/lang/StringBuffer", "setLength", "(I)V",
         [](VM&, Frame&, std::span<Slot> args) {
             ObjRef self = args[0].as_ref();
@@ -1766,6 +1922,40 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
             try {
                 f.push_int(std::stoi(v.string_value(args[0].as_ref()),
                                      nullptr, args[1].as_int()));
+            } catch (...) { f.push_int(0); }
+        });
+
+    // Byte / Short parseXxx — sibling implementations of Integer.parseInt,
+    // narrowed to the target type. Without these the auto-stub returns 0
+    // which silently breaks any game whose level/asset loader reads byte
+    // values from a text payload (Duke Nukem Bikini Project gets stuck on
+    // its first level load without parseByte).
+    vm.register_native("java/lang/Byte", "parseByte",
+        "(Ljava/lang/String;)B",
+        [](VM& v, Frame& f, std::span<Slot> args) {
+            try { f.push_int((int8_t)std::stoi(v.string_value(args[0].as_ref()))); }
+            catch (...) { f.push_int(0); }
+        });
+    vm.register_native("java/lang/Byte", "parseByte",
+        "(Ljava/lang/String;I)B",
+        [](VM& v, Frame& f, std::span<Slot> args) {
+            try {
+                f.push_int((int8_t)std::stoi(v.string_value(args[0].as_ref()),
+                                             nullptr, args[1].as_int()));
+            } catch (...) { f.push_int(0); }
+        });
+    vm.register_native("java/lang/Short", "parseShort",
+        "(Ljava/lang/String;)S",
+        [](VM& v, Frame& f, std::span<Slot> args) {
+            try { f.push_int((int16_t)std::stoi(v.string_value(args[0].as_ref()))); }
+            catch (...) { f.push_int(0); }
+        });
+    vm.register_native("java/lang/Short", "parseShort",
+        "(Ljava/lang/String;I)S",
+        [](VM& v, Frame& f, std::span<Slot> args) {
+            try {
+                f.push_int((int16_t)std::stoi(v.string_value(args[0].as_ref()),
+                                              nullptr, args[1].as_int()));
             } catch (...) { f.push_int(0); }
         });
 
@@ -2237,9 +2427,13 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
         [](VM&, Frame&, std::span<Slot>) {});
     vm.register_native("java/lang/Thread", "yield", "()V",
         [](VM& v, Frame&, std::span<Slot>) {
-            // Pump SDL events + deliver input to the current displayable so
-            // games whose main loop invalidates only on user input (wait for
-            // keyPressed to flip a repaint-needed flag) aren't deadlocked.
+            // Actually yield to other green threads FIRST — independent of
+            // the display state. Age of Heroes' M.startApp() calls a.f(-1)
+            // which spins on Thread.yield() waiting for a worker to flip a
+            // shared int, and only THEN calls Display.setCurrent. Gating
+            // the swap on display.is_open() meant the worker never ran and
+            // startup deadlocked.
+            v.scheduler.yield();
             extern ObjRef g_current_displayable;
             Display& d = Display::instance();
             if (!d.is_open()) return;
@@ -2952,6 +3146,14 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
         "getCurrent", "()Ljavax/microedition/lcdui/Displayable;",
         [](VM&, Frame& f, std::span<Slot>) {
             extern ObjRef g_current_displayable;
+            if (std::getenv("J2ME_TRACE_DISP")) {
+                static ObjRef last = (ObjRef)-1;
+                if (g_current_displayable != last) {
+                    last = g_current_displayable;
+                    std::fprintf(stderr, "[disp] getCurrent -> %u\n",
+                                 (unsigned)g_current_displayable);
+                }
+            }
             f.push_ref(g_current_displayable);
         });
 
@@ -2986,136 +3188,347 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
             ObjRef displayable = args[1].as_ref();
             if (displayable == NULL_REF) return;
 
-            // Check if this is a List — if so, run an interactive menu loop
+            // Check if this is a List — if so, run an interactive menu loop.
+            // PhoneME-style rendering: left-aligned rows, marker column for
+            // EXCLUSIVE/MULTIPLE, full-width inverted highlight, edge scroll
+            // arrows, and a softbar that routes BACK/EXIT to the left button
+            // and the SELECT/OK command to the right button.
             auto lit = g_lists.find(displayable);
             if (lit != g_lists.end()) {
                 ListData& ld = lit->second;
                 Display& d = Display::instance();
                 if (!d.is_open()) d.open(g_screen_w, g_screen_h);
 
-                // Interactive list loop
+                // MIDP Command types (Command.SCREEN=1, BACK=2, CANCEL=3,
+                // OK=4, HELP=5, STOP=6, EXIT=7, ITEM=8).
+                auto cmd_type = [](ObjRef r) -> int {
+                    auto it = g_command_info.find(r);
+                    return it == g_command_info.end() ? 0 : it->second.type;
+                };
+                auto cmd_label = [&](ObjRef r) -> std::string {
+                    auto it = g_command_info.find(r);
+                    if (it == g_command_info.end() || it->second.label == NULL_REF)
+                        return "";
+                    return v.string_value(it->second.label);
+                };
+
+                // Resolve listener: List-specific override wins, else the
+                // generic Displayable map.
+                auto resolve_listener = [&]() -> ObjRef {
+                    if (ld.command_listener != NULL_REF) return ld.command_listener;
+                    auto clit = g_command_listeners.find(displayable);
+                    return (clit != g_command_listeners.end()) ? clit->second : NULL_REF;
+                };
+
+                // Pick left/right softkey commands. Left prefers BACK then
+                // EXIT/CANCEL/STOP. Right gets the first OK/SCREEN/ITEM, or
+                // List.SELECT_COMMAND for IMPLICIT lists.
+                auto pick_softkeys = [&](ObjRef& left_out, ObjRef& right_out,
+                                         std::string& left_label,
+                                         std::string& right_label) {
+                    left_out = right_out = NULL_REF;
+                    auto cit = g_commands.find(displayable);
+                    std::vector<ObjRef> cmds;
+                    if (cit != g_commands.end()) cmds = cit->second;
+                    // First pass: find best BACK-ish for left.
+                    int left_rank = 99;
+                    for (ObjRef c : cmds) {
+                        int t = cmd_type(c);
+                        int r = (t == 2 ? 0 : t == 7 ? 1 : t == 3 ? 2 : t == 6 ? 3 : 99);
+                        if (r < left_rank) { left_rank = r; left_out = c; }
+                    }
+                    // Second pass: first OK/SCREEN/ITEM for right.
+                    for (ObjRef c : cmds) {
+                        if (c == left_out) continue;
+                        int t = cmd_type(c);
+                        if (t == 1 || t == 4 || t == 8) { right_out = c; break; }
+                    }
+                    // IMPLICIT list with no explicit OK-ish: use SELECT_COMMAND.
+                    if (right_out == NULL_REF && ld.type == 3 /*IMPLICIT*/
+                        && ld.select_command != NULL_REF)
+                        right_out = ld.select_command;
+                    // Fall back to any non-left command on the right.
+                    if (right_out == NULL_REF) {
+                        for (ObjRef c : cmds)
+                            if (c != left_out) { right_out = c; break; }
+                    }
+                    left_label  = (left_out  != NULL_REF) ? cmd_label(left_out)  : "";
+                    right_label = (right_out != NULL_REF) ? cmd_label(right_out) : "";
+                };
+
+                auto fire_command = [&](ObjRef cmd) {
+                    if (cmd == NULL_REF) return;
+                    ObjRef listener = resolve_listener();
+                    if (listener == NULL_REF) return;
+                    HeapObject* lobj = v.heap().deref(listener);
+                    if (!lobj || !lobj->klass) return;
+                    MethodDef* ca = lobj->klass->resolve_virtual(
+                        "commandAction",
+                        "(Ljavax/microedition/lcdui/Command;"
+                        "Ljavax/microedition/lcdui/Displayable;)V");
+                    if (!ca) return;
+                    try {
+                        v.invoke(ca, lobj->klass, {
+                            Slot::from_ref(listener),
+                            Slot::from_ref(cmd),
+                            Slot::from_ref(displayable)
+                        });
+                    } catch (const QuitRequest&) { throw; }
+                    catch (...) {}
+                };
+
+                int scroll_top = 0;  // index of first visible row
+
                 while (true) {
-                    // Render
                     SDL_Surface* scr = d.screen();
-                    SDL_FillRect(scr, nullptr, SDL_MapRGBA(scr->format, 255, 255, 255, 255));
-
                     int sw = scr->w, sh = scr->h;
-                    uint32_t bgColor   = SDL_MapRGBA(scr->format, 255, 255, 255, 255);
-                    uint32_t textColor = SDL_MapRGBA(scr->format, 0, 0, 0, 255);
-                    uint32_t lineColor = SDL_MapRGBA(scr->format, 0x77, 0x77, 0x77, 255);
-                    SDL_Color textSDL  = {0, 0, 0, 255};
-                    SDL_Color whiteSDL = {255, 255, 255, 255};
+                    uint32_t bgColor   = SDL_MapRGBA(scr->format, 0xF4, 0xF4, 0xF4, 255);
+                    uint32_t titleBg   = SDL_MapRGBA(scr->format, 0x33, 0x55, 0x88, 255);
+                    uint32_t textColor = SDL_MapRGBA(scr->format, 0x10, 0x10, 0x10, 255);
+                    uint32_t lineColor = SDL_MapRGBA(scr->format, 0x88, 0x88, 0x88, 255);
+                    uint32_t hlColor   = SDL_MapRGBA(scr->format, 0x33, 0x55, 0x88, 255);
+                    SDL_Color textSDL  = {0x10, 0x10, 0x10, 255};
+                    SDL_Color titleSDL = {0xFF, 0xFF, 0xFF, 255};
+                    SDL_Color hlSDL    = {0xFF, 0xFF, 0xFF, 255};
 
-                    TTF_Font* titleFont = get_ttf_font(11, false);
-                    TTF_Font* itemFont  = get_ttf_font(11, false);
-                    TTF_Font* cmdFont   = get_ttf_font(9, false);
-                    int titleH  = titleFont ? TTF_FontHeight(titleFont) + 6 : 20;
-                    int itemH   = itemFont  ? TTF_FontHeight(itemFont) + 4  : 16;
-                    int cmdBarH = cmdFont   ? TTF_FontHeight(cmdFont) + 4   : 14;
+                    SDL_FillRect(scr, nullptr, bgColor);
 
-                    // Title bar
+                    TTF_Font* titleFont = get_ttf_font(12, true);
+                    TTF_Font* itemFont  = get_ttf_font(12, false);
+                    TTF_Font* cmdFont   = get_ttf_font(10, true);
+                    int titleH  = titleFont ? TTF_FontHeight(titleFont) + 6 : 22;
+                    int itemH   = itemFont  ? TTF_FontHeight(itemFont) + 6  : 20;
+                    int cmdBarH = cmdFont   ? TTF_FontHeight(cmdFont) + 6   : 18;
+
+                    // Title bar — solid colored band, white text centered.
+                    { SDL_Rect tb = {0, 0, sw, titleH}; SDL_FillRect(scr, &tb, titleBg); }
                     if (titleFont && !ld.title.empty()) {
-                        SDL_Surface* ts = TTF_RenderUTF8_Blended(titleFont, ld.title.c_str(), textSDL);
+                        SDL_Surface* ts = TTF_RenderUTF8_Blended(titleFont, ld.title.c_str(), titleSDL);
                         if (ts) {
-                            SDL_Rect dr = {(sw - ts->w) / 2, 3, ts->w, ts->h};
+                            SDL_Rect dr = {(sw - ts->w) / 2,
+                                           (titleH - ts->h) / 2, ts->w, ts->h};
                             SDL_BlitSurface(ts, nullptr, scr, &dr);
                             SDL_FreeSurface(ts);
                         }
                     }
-                    // Title separator line (gray)
-                    { SDL_Rect l = {0, titleH, sw, 1}; SDL_FillRect(scr, &l, lineColor); }
 
-                    // Items (centered, black highlight for selected)
-                    int itemsY = titleH + 2;
+                    // Bottom softbar layout.
+                    int barY = sh - cmdBarH;
+                    { SDL_Rect l = {0, barY, sw, 1}; SDL_FillRect(scr, &l, lineColor); }
+
+                    // Items area between title and softbar.
+                    int itemsY      = titleH + 2;
+                    int itemsAvail  = barY - itemsY - 2;
+                    int rowsVisible = (itemH > 0) ? std::max(1, itemsAvail / itemH) : 1;
+                    int total       = (int)ld.items.size();
+
+                    // Keep cursor on screen.
+                    if (ld.selected < 0) ld.selected = 0;
+                    if (ld.selected >= total) ld.selected = std::max(0, total - 1);
+                    if (ld.selected < scroll_top) scroll_top = ld.selected;
+                    if (ld.selected >= scroll_top + rowsVisible)
+                        scroll_top = ld.selected - rowsVisible + 1;
+                    if (scroll_top < 0) scroll_top = 0;
+
+                    // Marker column for EXCLUSIVE (1) / MULTIPLE (2);
+                    // IMPLICIT (3) has no marker — full-width highlight only.
+                    int markerW = (ld.type == 1 || ld.type == 2) ? 18 : 6;
+                    int textPadL = markerW;
+                    int textPadR = 6;
+
                     if (itemFont) {
-                        for (int i = 0; i < (int)ld.items.size(); i++) {
+                        int last = std::min(total, scroll_top + rowsVisible);
+                        for (int i = scroll_top; i < last; ++i) {
                             bool sel = (i == ld.selected);
-                            int y = itemsY + i * itemH;
+                            int y = itemsY + (i - scroll_top) * itemH;
                             if (sel) {
                                 SDL_Rect hl = {0, y, sw, itemH};
-                                SDL_FillRect(scr, &hl, textColor);
+                                SDL_FillRect(scr, &hl, hlColor);
+                            }
+                            // EXCLUSIVE radio / MULTIPLE checkbox
+                            if (ld.type == 1 || ld.type == 2) {
+                                int mx = 4, my = y + (itemH - 10) / 2;
+                                uint32_t mc = sel ? hlSDL.r << 16 | hlSDL.g << 8 | hlSDL.b
+                                                  : 0x101010;
+                                (void)mc;
+                                uint32_t markerColor =
+                                    SDL_MapRGBA(scr->format,
+                                                sel ? 0xFF : 0x10,
+                                                sel ? 0xFF : 0x10,
+                                                sel ? 0xFF : 0x10, 255);
+                                if (ld.type == 2) {
+                                    // checkbox outline
+                                    SDL_Rect top    = {mx, my, 10, 1};
+                                    SDL_Rect bot    = {mx, my + 9, 10, 1};
+                                    SDL_Rect lft    = {mx, my, 1, 10};
+                                    SDL_Rect rgt    = {mx + 9, my, 1, 10};
+                                    SDL_FillRect(scr, &top, markerColor);
+                                    SDL_FillRect(scr, &bot, markerColor);
+                                    SDL_FillRect(scr, &lft, markerColor);
+                                    SDL_FillRect(scr, &rgt, markerColor);
+                                } else {
+                                    // EXCLUSIVE: simple square outline as
+                                    // radio approximation (no per-pixel arc
+                                    // primitive in SDL2 base).
+                                    SDL_Rect outline = {mx, my, 10, 10};
+                                    SDL_FillRect(scr, &outline, markerColor);
+                                    SDL_Rect inset = {mx + 1, my + 1, 8, 8};
+                                    SDL_FillRect(scr, &inset, sel ? hlColor : bgColor);
+                                }
+                                bool checked = (i < (int)ld.items.size() &&
+                                                i == ld.selected /*single-select fallback*/);
+                                if (ld.type == 2 || ld.type == 1) {
+                                    if (checked) {
+                                        SDL_Rect fill = {mx + 3, my + 3, 4, 4};
+                                        SDL_FillRect(scr, &fill, markerColor);
+                                    }
+                                }
                             }
                             SDL_Surface* is = TTF_RenderUTF8_Blended(
-                                itemFont, ld.items[i].c_str(), sel ? whiteSDL : textSDL);
+                                itemFont, ld.items[i].text.c_str(),
+                                sel ? hlSDL : textSDL);
                             if (is) {
-                                SDL_Rect dr = {(sw - is->w) / 2, y + 2, is->w, is->h};
+                                SDL_Rect dr = {textPadL,
+                                               y + (itemH - is->h) / 2, is->w, is->h};
+                                // Clip to row width.
+                                SDL_Rect clip = {textPadL, y, sw - textPadL - textPadR, itemH};
+                                SDL_SetClipRect(scr, &clip);
                                 SDL_BlitSurface(is, nullptr, scr, &dr);
+                                SDL_SetClipRect(scr, nullptr);
                                 SDL_FreeSurface(is);
                             }
                         }
                     }
 
-                    // Bottom command bar
-                    int barY = sh - cmdBarH;
-                    { SDL_Rect l = {0, barY, sw, 1}; SDL_FillRect(scr, &l, lineColor); }
+                    // Scroll arrow indicators (top/bottom edges of items area).
+                    if (scroll_top > 0) {
+                        // up arrow ▲
+                        for (int row = 0; row < 4; ++row) {
+                            int w = row * 2 + 1;
+                            SDL_Rect r = {(sw - w) / 2, itemsY + row, w, 1};
+                            SDL_FillRect(scr, &r, lineColor);
+                        }
+                    }
+                    if (scroll_top + rowsVisible < total) {
+                        // down arrow ▼
+                        for (int row = 0; row < 4; ++row) {
+                            int w = (3 - row) * 2 + 1;
+                            SDL_Rect r = {(sw - w) / 2, barY - 5 + row, w, 1};
+                            SDL_FillRect(scr, &r, lineColor);
+                        }
+                    }
+
+                    // Softbar text. PhoneME-style:
+                    //   left  = BACK/EXIT/CANCEL/STOP if any, else blank
+                    //   right = first OK/SCREEN/ITEM, else SELECT_COMMAND for IMPLICIT
+                    ObjRef left_cmd, right_cmd;
+                    std::string left_label, right_label;
+                    pick_softkeys(left_cmd, right_cmd, left_label, right_label);
                     if (cmdFont) {
-                        // "X of N" centered
+                        if (!left_label.empty()) {
+                            SDL_Surface* ls = TTF_RenderUTF8_Blended(cmdFont,
+                                left_label.c_str(), textSDL);
+                            if (ls) {
+                                SDL_Rect dr = {4, barY + (cmdBarH - ls->h) / 2,
+                                               ls->w, ls->h};
+                                SDL_BlitSurface(ls, nullptr, scr, &dr);
+                                SDL_FreeSurface(ls);
+                            }
+                        }
+                        if (!right_label.empty()) {
+                            SDL_Surface* rs = TTF_RenderUTF8_Blended(cmdFont,
+                                right_label.c_str(), textSDL);
+                            if (rs) {
+                                SDL_Rect dr = {sw - rs->w - 4,
+                                               barY + (cmdBarH - rs->h) / 2,
+                                               rs->w, rs->h};
+                                SDL_BlitSurface(rs, nullptr, scr, &dr);
+                                SDL_FreeSurface(rs);
+                            }
+                        }
+                        // Center: "i of N"
                         char counter[32];
-                        snprintf(counter, sizeof(counter), "%d of %d",
-                                 ld.selected + 1, (int)ld.items.size());
+                        snprintf(counter, sizeof(counter), "%d/%d",
+                                 ld.selected + 1, total);
                         SDL_Surface* cs = TTF_RenderUTF8_Blended(cmdFont, counter, textSDL);
                         if (cs) {
-                            SDL_Rect dr = {(sw - cs->w) / 2, barY + 2, cs->w, cs->h};
+                            SDL_Rect dr = {(sw - cs->w) / 2,
+                                           barY + (cmdBarH - cs->h) / 2,
+                                           cs->w, cs->h};
                             SDL_BlitSurface(cs, nullptr, scr, &dr);
                             SDL_FreeSurface(cs);
-                        }
-                        // "Exit" right-aligned
-                        SDL_Surface* es = TTF_RenderUTF8_Blended(cmdFont, "Exit", textSDL);
-                        if (es) {
-                            SDL_Rect dr = {sw - es->w - 4, barY + 2, es->w, es->h};
-                            SDL_BlitSurface(es, nullptr, scr, &dr);
-                            SDL_FreeSurface(es);
                         }
                     }
 
                     if (!d.flush()) throw QuitRequest{};
 
-                    // Handle input
                     auto presses = d.take_key_presses();
                     d.take_key_releases();  // drain
+                    // Phone profiles can deliver both the MIDP code AND the
+                    // numeric-keypad alias for the same physical press
+                    // (Sony-Ericsson sends -1 plus '2' for D-pad UP), so
+                    // collapse into per-action booleans first and apply
+                    // each action at most once per frame.
+                    bool act_up = false, act_down = false,
+                         act_fire = false, act_soft1 = false, act_soft2 = false;
                     for (int key : presses) {
-                        if (key == -1 && ld.selected > 0) ld.selected--;  // UP
-                        if (key == -2 && ld.selected < (int)ld.items.size() - 1) ld.selected++;  // DOWN
-                        if (key == -7) {  // SOFT2 = Exit
-                            throw QuitRequest{};
+                        if (key == -1 || key == '2') act_up    = true;
+                        if (key == -2 || key == '8') act_down  = true;
+                        if (key == -5 || key == '5') act_fire  = true;
+                        if (key == -6)               act_soft1 = true;
+                        if (key == -7)               act_soft2 = true;
+                    }
+                    if (act_up   && ld.selected > 0)         ld.selected--;
+                    if (act_down && ld.selected < total - 1) ld.selected++;
+                    if (act_fire || act_soft1) {
+                        ObjRef cmd = act_soft1 ? left_cmd : right_cmd;
+                        if (cmd == NULL_REF && !act_soft1)
+                            cmd = ld.select_command;
+                        if (cmd == NULL_REF && right_cmd != NULL_REF)
+                            cmd = right_cmd;
+                        if (cmd != NULL_REF) { fire_command(cmd); return; }
+                    }
+                    if (act_soft2) {
+                        if (left_cmd != NULL_REF) {
+                            fire_command(left_cmd);
+                            return;
                         }
-                        if (key == -5 || key == -6) {  // FIRE or SOFT1 = select
-                            // Fire commandAction on the listener
-                            ObjRef listener = ld.command_listener;
-                            if (listener == NULL_REF) {
-                                auto clit = g_command_listeners.find(displayable);
-                                if (clit != g_command_listeners.end())
-                                    listener = clit->second;
-                            }
-                            if (listener != NULL_REF) {
-                                HeapObject* lobj = v.heap().deref(listener);
-                                if (lobj && lobj->klass) {
-                                    MethodDef* ca = lobj->klass->resolve_virtual(
-                                        "commandAction",
-                                        "(Ljavax/microedition/lcdui/Command;Ljavax/microedition/lcdui/Displayable;)V");
-                                    if (ca) {
-                                        try {
-                                            v.invoke(ca, lobj->klass, {
-                                                Slot::from_ref(ld.command_listener),
-                                                Slot::from_ref(ld.select_command),
-                                                Slot::from_ref(displayable)
-                                            });
-                                        } catch (const QuitRequest&) { throw; }
-                                        catch (...) {}
-                                    }
-                                }
-                            }
-                            return;  // exit list loop
-                        }
+                        throw QuitRequest{};
                     }
                     SDL_Delay(30);
                 }
                 return;
             }
 
-            // Not a List — remember as current canvas & call showNotify().
+            // Alert (single-arg setCurrent): we don't render an Alert UI,
+            // so following real J2ME's "after OK return to previous screen"
+            // behaviour by leaving g_current_displayable untouched. Anno
+            // 1503 sets a welcome Alert (this.cb) and then later runs game
+            // logic that checks `Display.getCurrent() == this(canvas)` —
+            // updating current to the Alert here makes that check fail
+            // forever and freezes input handling. Print the alert text so
+            // the user still sees the message in the log.
+            auto ait = g_alerts.find(displayable);
+            if (ait != g_alerts.end()) {
+                std::fprintf(stderr, "[alert] %s%s%s\n",
+                    ait->second.title.c_str(),
+                    ait->second.title.empty() || ait->second.text.empty() ? "" : ": ",
+                    ait->second.text.c_str());
+                if (std::getenv("J2ME_TRACE_DISP"))
+                    std::fprintf(stderr, "[disp] setCurrent(Alert %u) — keeping prior current\n",
+                                 (unsigned)displayable);
+                return;
+            }
+
+            // Not a List or Alert — remember as current canvas & call showNotify().
             extern ObjRef g_current_displayable;
             g_current_displayable = displayable;
+            if (std::getenv("J2ME_TRACE_DISP")) {
+                HeapObject* dobj = v.heap().deref(displayable);
+                std::fprintf(stderr, "[disp] setCurrent -> %u (class=%s)\n",
+                             (unsigned)displayable,
+                             (dobj && dobj->klass) ? dobj->klass->name.c_str() : "?");
+            }
             HeapObject* obj = v.heap().deref(displayable);
             if (!obj || !obj->klass) return;
             MethodDef* sn = obj->klass->resolve_virtual("showNotify", "()V");
@@ -3164,8 +3577,10 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
             ObjRef str_arr = args[3].as_ref();
             HeapObject* arr = v.heap().deref(str_arr);
             if (arr) {
-                for (int32_t i = 0; i < arr->array_length(); i++)
-                    ld.items.push_back(v.string_value(arr->array_slots()[i].as_ref()));
+                for (int32_t i = 0; i < arr->array_length(); i++) {
+                    ObjRef sref = arr->array_slots()[i].as_ref();
+                    ld.items.push_back({sref, v.string_value(sref)});
+                }
             }
             g_lists[self] = std::move(ld);
         });
@@ -3175,7 +3590,8 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
         [](VM& v, Frame& f, std::span<Slot> args) {
             auto it = g_lists.find(args[0].as_ref());
             if (it != g_lists.end()) {
-                it->second.items.push_back(v.string_value(args[1].as_ref()));
+                ObjRef sref = args[1].as_ref();
+                it->second.items.push_back({sref, v.string_value(sref)});
                 f.push_int((int32_t)it->second.items.size() - 1);
             } else {
                 f.push_int(0);
@@ -3208,8 +3624,13 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
         [](VM& v, Frame& f, std::span<Slot> args) {
             auto it = g_lists.find(args[0].as_ref());
             int idx = args[1].as_int();
-            if (it != g_lists.end() && idx >= 0 && idx < (int)it->second.items.size())
-                f.push_ref(v.new_string(it->second.items[idx]));
+            if (it != g_lists.end() && idx >= 0
+                && idx < (int)it->second.items.size()
+                && it->second.items[idx].ref != NULL_REF)
+                // Return the original ObjRef so == against the ref the
+                // caller appended (e.g. a Command's getLabel() result)
+                // succeeds — Anno 1503's commandAction matches by identity.
+                f.push_ref(it->second.items[idx].ref);
             else
                 f.push_ref(v.new_string(""));
         });
@@ -3242,10 +3663,17 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
     vm.register_native("javax/microedition/lcdui/List",
         "addCommand", "(Ljavax/microedition/lcdui/Command;)V",
         [](VM&, Frame&, std::span<Slot> args) {
-            // Store the first command as the select command
-            auto it = g_lists.find(args[0].as_ref());
+            ObjRef list = args[0].as_ref();
+            ObjRef cmd  = args[1].as_ref();
+            // First command added doubles as the implicit select target.
+            auto it = g_lists.find(list);
             if (it != g_lists.end() && it->second.select_command == NULL_REF)
-                it->second.select_command = args[1].as_ref();
+                it->second.select_command = cmd;
+            // Mirror to the shared Displayable command vector so the List
+            // renderer's softbar can pick BACK/EXIT vs OK/ITEM commands.
+            auto& cmds = g_commands[list];
+            if (std::find(cmds.begin(), cmds.end(), cmd) == cmds.end())
+                cmds.push_back(cmd);
         });
 
     // List.SELECT_COMMAND — static field, used by IMPLICIT lists
@@ -3300,9 +3728,23 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
         "(Ljavax/microedition/lcdui/Canvas;Z)V",
         "suppressKeyEvents not tracked; we always deliver key events",
         [](VM&, Frame&, std::span<Slot>) {});
+    // GameCanvas.getKeyStates returns the OR of every direction/FIRE/GAME_*
+    // bit currently held — keyboard *and* on-screen keypad. Display already
+    // maintains this bitmask; the previous stub returned 0, which deadlocked
+    // poll-driven menus (Final Fantasy's language picker, etc.) that wait
+    // for any key bit to flip on.
+    //
+    // Many such games' main loops poll-and-spin without ever calling
+    // Thread.yield / Canvas.repaint, so SDL events would otherwise never
+    // get pumped and the bitmask would stay forever stale. Pump them here
+    // before reading so each call sees an up-to-date snapshot.
     vm.register_native("javax/microedition/lcdui/game/GameCanvas",
         "getKeyStates", "()I",
-        [](VM&, Frame& f, std::span<Slot>) { f.push_int(0); });
+        [](VM&, Frame& f, std::span<Slot>) {
+            Display& d = Display::instance();
+            if (d.is_open() && !d.flush()) throw QuitRequest{};
+            f.push_int(d.key_states());
+        });
     vm.register_noop("javax/microedition/lcdui/game/GameCanvas",
         "flushGraphics", "()V",
         "we draw direct to Display surface; no back-buffer to flip",
@@ -4017,13 +4459,15 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
     // Each Player is backed by either a Mix_Music* (MIDI) or Mix_Chunk* (WAV).
 
     struct PlayerData {
-        Mix_Music* music = nullptr;   // for MIDI
+        Mix_Music* music = nullptr;   // for non-MIDI streamed formats (MP3/OGG/...)
         Mix_Chunk* chunk = nullptr;   // for WAV/PCM
+        bool is_midi = false;         // true → playback uses Sonivox EAS via the
+                                      //         music hook below, not music/chunk
         int loop_count = 1;           // -1 = indefinite
         int channel = -1;             // assigned mixer channel for chunks
         SDL_RWops* rw = nullptr;      // keep alive for SDL_mixer
         std::vector<uint8_t> buf;     // owns the byte data
-        uint64_t start_us = 0;        // wall clock at last Mix_PlayMusic
+        uint64_t start_us = 0;        // wall clock at last play
         int64_t  duration_us = -1;    // best-effort duration (-1 = unknown)
     };
     static std::unordered_map<ObjRef, PlayerData> g_players;
@@ -4047,6 +4491,8 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
         else {
             int freq = 0, chans = 0; Uint16 fmt = 0;
             Mix_QuerySpec(&freq, &fmt, &chans);
+            g_eas_mixer_rate = freq > 0 ? freq : 48000;
+            g_eas_mixer_channels = chans > 0 ? chans : 2;
             fprintf(stderr, "[audio] device open: %dHz fmt=0x%x ch=%d "
                     "init=0x%x (requested=0x%x)\n",
                     freq, fmt, chans, init_flags, requested);
@@ -4054,6 +4500,12 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
             fprintf(stderr, "[audio] music decoders (%d):", n);
             for (int i = 0; i < n; ++i) fprintf(stderr, " %s", Mix_GetMusicDecoder(i));
             fprintf(stderr, "\n");
+            if (eas::init()) {
+                fprintf(stderr, "[audio] EAS ready: %dHz ch=%d\n",
+                        eas::sample_rate(), eas::channels());
+            } else {
+                fprintf(stderr, "[audio] EAS init failed; MIDI will be silent\n");
+            }
         }
         Mix_AllocateChannels(16);
         g_mixer_inited = true;
@@ -4112,18 +4564,23 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
                 for (auto& c : nd) c = (char)std::tolower((unsigned char)c);
                 return ct.find(nd) != std::string::npos;
             };
-            bool is_music = contains_ic("midi") || contains_ic("mid")
+            const uint8_t* h = pd.buf.data();
+            size_t hn = pd.buf.size();
+            // Detect MIDI first — we don't trust Mix_LoadMUS_RW with it; route
+            // through EAS instead at start() time.
+            bool ct_says_midi = contains_ic("midi") || contains_ic("mid");
+            bool magic_says_midi = hn >= 4 && h[0]=='M' && h[1]=='T'
+                                          && h[2]=='h' && h[3]=='d';
+            pd.is_midi = ct_says_midi || magic_says_midi;
+
+            bool is_music = pd.is_midi
                          || contains_ic("mpeg") || contains_ic("mp3")
                          || contains_ic("ogg")  || contains_ic("vorbis")
                          || contains_ic("flac") || contains_ic("xm")
                          || contains_ic("mod");
-            const uint8_t* h = pd.buf.data();
-            size_t hn = pd.buf.size();
             if (!is_music && hn >= 4) {
-                // MIDI: 'MThd'
-                if (h[0]=='M' && h[1]=='T' && h[2]=='h' && h[3]=='d') is_music = true;
                 // MP3: ID3v2 tag, or MPEG frame sync (0xFFE0 mask)
-                else if (h[0]=='I' && h[1]=='D' && h[2]=='3') is_music = true;
+                if (h[0]=='I' && h[1]=='D' && h[2]=='3') is_music = true;
                 else if (h[0]==0xFF && (h[1] & 0xE0) == 0xE0) is_music = true;
                 // OGG: 'OggS'
                 else if (h[0]=='O' && h[1]=='g' && h[2]=='g' && h[3]=='S') is_music = true;
@@ -4133,7 +4590,9 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
                 // Don't bother sniffing — content-type catches most cases.
             }
 
-            if (is_music) {
+            if (pd.is_midi) {
+                // No Mix_Music* — Player.start() will hand pd.buf to EAS.
+            } else if (is_music) {
                 pd.music = Mix_LoadMUS_RW(pd.rw, 0);
                 if (!pd.music) {
                     fprintf(stderr, "[audio] Mix_LoadMUS_RW failed: %s (size=%zu, head=",
@@ -4141,11 +4600,6 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
                     size_t n = std::min<size_t>(16, pd.buf.size());
                     for (size_t i = 0; i < n; ++i) fprintf(stderr, "%02X ", pd.buf[i]);
                     fprintf(stderr, ")\n");
-                    fprintf(stderr,
-                        "[audio] Mix_HasMusicDecoder(MP3)=%d (TIMIDITY)=%d (OGG)=%d\n",
-                        Mix_HasMusicDecoder("MP3"),
-                        Mix_HasMusicDecoder("TIMIDITY"),
-                        Mix_HasMusicDecoder("OGG"));
                 }
             } else {
                 pd.chunk = Mix_LoadWAV_RW(pd.rw, 0);
@@ -4279,7 +4733,15 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
             if (it == g_players.end()) return;
             PlayerData& pd = it->second;
             int loops = (pd.loop_count == -1) ? -1 : pd.loop_count - 1;
-            if (pd.music) {
+            if (pd.is_midi) {
+                bool ok = eas_music_start(pd.buf, loops);
+                if (ok) {
+                    pd.start_us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count();
+                }
+                fprintf(stderr, "[audio] EAS play %s vol=%d\n",
+                        ok ? "ok" : "failed", Mix_VolumeMusic(-1));
+            } else if (pd.music) {
                 int rc = Mix_PlayMusic(pd.music, loops);
                 if (rc == 0) {
                     pd.start_us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
@@ -4302,10 +4764,12 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
             auto it = g_players.find(args[0].as_ref());
             if (it == g_players.end()) return;
             PlayerData& pd = it->second;
-            fprintf(stderr, "[audio] Player.stop ref=%u %s\n",
-                    args[0].as_ref(),
-                    pd.music ? "music" : (pd.chunk ? "chunk" : "empty"));
-            if (pd.music) Mix_HaltMusic();
+            const char* kind = pd.is_midi ? "midi"
+                             : pd.music ? "music"
+                             : (pd.chunk ? "chunk" : "empty");
+            fprintf(stderr, "[audio] Player.stop ref=%u %s\n", args[0].as_ref(), kind);
+            if (pd.is_midi)        eas_music_stop();
+            else if (pd.music)     Mix_HaltMusic();
             else if (pd.channel >= 0) Mix_HaltChannel(pd.channel);
         });
 
@@ -4315,12 +4779,14 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
             auto it = g_players.find(args[0].as_ref());
             if (it == g_players.end()) return;
             PlayerData& pd = it->second;
-            fprintf(stderr, "[audio] Player.close ref=%u %s\n",
-                    args[0].as_ref(),
-                    pd.music ? "music" : (pd.chunk ? "chunk" : "empty"));
-            if (pd.music)  { Mix_HaltMusic(); Mix_FreeMusic(pd.music); }
-            if (pd.chunk)  { if (pd.channel >= 0) Mix_HaltChannel(pd.channel); Mix_FreeChunk(pd.chunk); }
-            if (pd.rw)     SDL_RWclose(pd.rw);
+            const char* kind = pd.is_midi ? "midi"
+                             : pd.music ? "music"
+                             : (pd.chunk ? "chunk" : "empty");
+            fprintf(stderr, "[audio] Player.close ref=%u %s\n", args[0].as_ref(), kind);
+            if (pd.is_midi) eas_music_stop();
+            if (pd.music)   { Mix_HaltMusic(); Mix_FreeMusic(pd.music); }
+            if (pd.chunk)   { if (pd.channel >= 0) Mix_HaltChannel(pd.channel); Mix_FreeChunk(pd.chunk); }
+            if (pd.rw)      SDL_RWclose(pd.rw);
             g_players.erase(it);
         });
 
@@ -4360,7 +4826,13 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
             auto it = g_players.find(args[0].as_ref());
             if (it != g_players.end()) {
                 PlayerData& pd = it->second;
-                if (pd.music) {
+                if (pd.is_midi) {
+                    // EAS doesn't expose a seek; mirror what we do for chunks
+                    // — halt and let the next start() replay from byte 0. Most
+                    // games call setMediaTime(0) + start() to loop a track,
+                    // which this handles correctly.
+                    eas_music_stop();
+                } else if (pd.music) {
                     Mix_RewindMusic();
                     if (us > 0) Mix_SetMusicPosition((double)us / 1e6);
                 } else if (pd.chunk && pd.channel >= 0) {
@@ -4381,7 +4853,9 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
             auto it = g_players.find(args[0].as_ref());
             if (it == g_players.end()) { f.push_long(-1); return; }
             PlayerData& pd = it->second;
-            if (pd.music && Mix_PlayingMusic()) {
+            bool playing = pd.is_midi ? (g_eas_music && !g_eas_music->eos)
+                                      : (pd.music && Mix_PlayingMusic());
+            if (playing) {
                 uint64_t now = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count();
                 f.push_long((int64_t)(now - pd.start_us));
@@ -4457,33 +4931,87 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
     struct NokiaSound {
         Mix_Music* music = nullptr;
         Mix_Chunk* chunk = nullptr;
+        bool is_midi = false;
         int channel = -1;
         SDL_RWops* rw = nullptr;
         std::vector<uint8_t> buf;
     };
     static std::unordered_map<ObjRef, NokiaSound> g_nokia_sounds;
 
+    // Shared body for both Sound.<init>([BI)V and Sound.init([BI)V — Nokia
+    // games re-init the same Sound instance to swap effects without
+    // allocating, so init() needs to do the same setup as the ctor.
+    //
+    // Routing:
+    //   • RIFF (WAV) → SDL_mixer
+    //   • everything else → Sonivox EAS at play() time. EAS can decode
+    //     SMF/MIDI, OTT (Nokia Smart Messaging Tone, hdr ~0x02 0x4a 0x3a),
+    //     iMelody, RTTTL, and XMF. Treating any non-WAV blob as
+    //     EAS-playable matches what real Nokia handsets did and unblocks
+    //     Gameloft titles whose SFX are OTT, not MIDI.
+    auto nokia_sound_assign = [ensure_mixer](VM& v, ObjRef self, ObjRef arr_ref) {
+        HeapObject* arr = v.heap().deref(arr_ref);
+        if (!arr) { g_nokia_sounds[self] = {}; return; }
+        ensure_mixer();
+        NokiaSound s;
+        s.buf.assign((uint8_t*)arr->array_bytes(),
+                     (uint8_t*)arr->array_bytes() + arr->array_length());
+        s.rw = SDL_RWFromConstMem(s.buf.data(), (int)s.buf.size());
+        bool is_wav = s.buf.size() >= 4 && s.buf[0] == 'R' &&
+                      s.buf[1] == 'I' && s.buf[2] == 'F' && s.buf[3] == 'F';
+        if (is_wav) {
+            s.chunk = Mix_LoadWAV_RW(s.rw, 0);
+        } else {
+            // MIDI, OTT, iMelody, RTTTL — let EAS handle whichever it is.
+            s.is_midi = true;
+        }
+        g_nokia_sounds[self] = std::move(s);
+    };
+
     vm.register_native("com/nokia/mid/sound/Sound", "<init>", "([BI)V",
-        [ensure_mixer](VM& v, Frame&, std::span<Slot> args) {
-            ObjRef self = args[0].as_ref();
-            ObjRef arr_ref = args[1].as_ref();
-            // int type = args[2].as_int();  // hint only
-            HeapObject* arr = v.heap().deref(arr_ref);
-            if (!arr) { g_nokia_sounds[self] = {}; return; }
-            ensure_mixer();
-            NokiaSound s;
-            s.buf.assign((uint8_t*)arr->array_bytes(),
-                         (uint8_t*)arr->array_bytes() + arr->array_length());
-            s.rw = SDL_RWFromConstMem(s.buf.data(), (int)s.buf.size());
-            // Detect by header: MThd → MIDI, RIFF → WAV.
-            bool is_midi = s.buf.size() >= 4 && s.buf[0] == 'M' &&
-                           s.buf[1] == 'T' && s.buf[2] == 'h' && s.buf[3] == 'd';
-            bool is_wav  = s.buf.size() >= 4 && s.buf[0] == 'R' &&
-                           s.buf[1] == 'I' && s.buf[2] == 'F' && s.buf[3] == 'F';
-            if (is_midi) s.music = Mix_LoadMUS_RW(s.rw, 0);
-            else if (is_wav) s.chunk = Mix_LoadWAV_RW(s.rw, 0);
-            // OTT tone format (type=1) isn't decoded — silent fallback.
-            g_nokia_sounds[self] = std::move(s);
+        [nokia_sound_assign](VM& v, Frame&, std::span<Slot> args) {
+            nokia_sound_assign(v, args[0].as_ref(), args[1].as_ref());
+        });
+    // Game-driven re-init: replaces the current sound's data without
+    // allocating a new Sound. Without this, only the very first sound
+    // played per Sound instance is audible and every subsequent track
+    // is silent. (Assassin's Creed loops one Sound for every SFX.)
+    vm.register_native("com/nokia/mid/sound/Sound", "init", "([BI)V",
+        [nokia_sound_assign](VM& v, Frame&, std::span<Slot> args) {
+            nokia_sound_assign(v, args[0].as_ref(), args[1].as_ref());
+        });
+
+    // getState() per Nokia spec: 0=PLAYING, 1=STOPPED, 3=UNINITIALIZED.
+    // We approximate by checking the mixer/EAS state; not perfectly
+    // accurate per-instance (Mix_PlayingMusic is global), but enough
+    // for poll-and-wait patterns most games use.
+    vm.register_native("com/nokia/mid/sound/Sound", "getState", "()I",
+        [](VM&, Frame& f, std::span<Slot> args) {
+            auto it = g_nokia_sounds.find(args[0].as_ref());
+            if (it == g_nokia_sounds.end()) { f.push_int(3); return; }
+            const NokiaSound& s = it->second;
+            bool playing =
+                (s.is_midi && g_eas_music && !g_eas_music->eos) ||
+                (s.music && Mix_PlayingMusic()) ||
+                (s.channel >= 0 && Mix_Playing(s.channel));
+            f.push_int(playing ? 0 : 1);
+        });
+
+    // setGain(int): 0..255 per Nokia. Map to SDL_mixer's 0..128 scale and
+    // apply globally — per-channel scaling would require tracking each
+    // sound's gain through play()/stop(), which most games don't need.
+    vm.register_native("com/nokia/mid/sound/Sound", "setGain", "(I)V",
+        [](VM&, Frame&, std::span<Slot> args) {
+            int g = args[1].as_int();
+            if (g < 0) g = 0; if (g > 255) g = 255;
+            int sdl_vol = g * MIX_MAX_VOLUME / 255;
+            Mix_VolumeMusic(sdl_vol);
+            Mix_Volume(-1, sdl_vol);
+        });
+    vm.register_native("com/nokia/mid/sound/Sound", "getGain", "()I",
+        [](VM&, Frame& f, std::span<Slot>) {
+            int v = Mix_VolumeMusic(-1);
+            f.push_int(v * 255 / MIX_MAX_VOLUME);
         });
     vm.register_native("com/nokia/mid/sound/Sound", "play", "(I)V",
         [](VM&, Frame&, std::span<Slot> args) {
@@ -4491,15 +5019,28 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
             if (it == g_nokia_sounds.end()) return;
             int loops_arg = args[1].as_int();   // 0 = infinite, 1 = once
             int loops = (loops_arg == 0) ? -1 : loops_arg - 1;
-            if (it->second.music) Mix_PlayMusic(it->second.music, loops);
-            else if (it->second.chunk)
-                it->second.channel = Mix_PlayChannel(-1, it->second.chunk, loops);
+            const auto& s = it->second;
+            const char* kind = s.is_midi ? "midi" :
+                               s.chunk   ? "wav"  :
+                               s.buf.empty() ? "empty" : "tone-or-unknown";
+            fprintf(stderr,
+                "[audio] NokiaSound.play kind=%s size=%zu hdr=%02x%02x%02x%02x\n",
+                kind, s.buf.size(),
+                s.buf.size() > 0 ? s.buf[0] : 0,
+                s.buf.size() > 1 ? s.buf[1] : 0,
+                s.buf.size() > 2 ? s.buf[2] : 0,
+                s.buf.size() > 3 ? s.buf[3] : 0);
+            if (s.is_midi) eas_music_start(s.buf, loops);
+            else if (s.music) Mix_PlayMusic(s.music, loops);
+            else if (s.chunk)
+                it->second.channel = Mix_PlayChannel(-1, s.chunk, loops);
         });
     vm.register_native("com/nokia/mid/sound/Sound", "stop", "()V",
         [](VM&, Frame&, std::span<Slot> args) {
             auto it = g_nokia_sounds.find(args[0].as_ref());
             if (it == g_nokia_sounds.end()) return;
-            if (it->second.music) Mix_HaltMusic();
+            if (it->second.is_midi) eas_music_stop();
+            else if (it->second.music) Mix_HaltMusic();
             else if (it->second.channel >= 0) Mix_HaltChannel(it->second.channel);
         });
 

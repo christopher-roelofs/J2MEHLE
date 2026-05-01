@@ -230,7 +230,7 @@ int main(int argc, char* argv[]) {
     // bundled assets change (e.g. new keypad layout shipped).
     static std::vector<std::string> kAndroidArgs;
     static std::vector<const char*> kAndroidArgv;
-    int n = j2me_android_bootstrap("v1", kAndroidArgs);
+    int n = j2me_android_bootstrap("v8-default-layout", kAndroidArgs);
     if (n <= 0) {
         std::cerr << "[android] bootstrap failed\n";
         return 1;
@@ -325,8 +325,25 @@ int main(int argc, char* argv[]) {
     }
     // Keypad prefs are deferred: Overlay::configure() picks them up when
     // Display::open() fires on the first paint.
+    fprintf(stderr,
+            "[config] loaded for stem=%s: resolution=%s keypad_layout=%s "
+            "keypad_visible=%d transparent_color_key=0x%x\n",
+            jar_stem.c_str(), cfg.resolution.c_str(),
+            cfg.keypad_layout.c_str(), cfg.keypad_visible ? 1 : 0,
+            cfg.transparent_color_key);
     Display::instance().overlay().prefer_layout_by_name(cfg.keypad_layout);
     Display::instance().overlay().prefer_visible(cfg.keypad_visible);
+    // Per-game transparent-colour-key override read by graphics_natives's
+    // PNG fallback (load_png_arg). Default 0xFF00FF (magic pink). -1 = off.
+    extern int g_transparent_color_key;
+    g_transparent_color_key = cfg.transparent_color_key;
+    // Per-game phone profile — drives microedition.platform (natives.cpp)
+    // and the SDL→MIDP key-code map (display.cpp).
+    extern std::string g_phone_type;
+    g_phone_type = cfg.phone_type.empty() ? "default" : cfg.phone_type;
+    // Per-game softkey swap (Anno 1503's reversed -6/-7 expectation).
+    extern bool g_softkeys_swap;
+    g_softkeys_swap = cfg.softkey_swap;
 
     // Optional resolution override. --resolution flag wins over a
     // positional WxH; either wins over config.json.
