@@ -27,7 +27,13 @@ actual suspend fun scanDir(path: String): List<LibraryItem> = emptyList()
 actual fun parentDir(path: String): String? = null
 actual fun leafName(path: String): String = path.substringAfterLast('/')
 actual fun samePath(a: String, b: String): Boolean = a == b
-actual fun discoverKeypadLayouts(): List<String> = listOf("minimal", "numpad")
+// No native runtime on the web yet, so no layouts to enumerate.
+actual fun discoverKeypadLayouts(): List<String> = emptyList()
+actual fun gameStem(entry: GameEntry): String = jarStem(entry.jarPath)
+actual fun hasFileAccess(): Boolean = true
+actual fun requestFileAccess() {}
+@androidx.compose.runtime.Composable actual fun PickerHost() {}
+
 actual fun loadGameConfig(stem: String): GameConfig {
     val raw = localStorage.getItem("j2me.cfg.$stem") ?: return GameConfig()
     val cfg = GameConfig()
@@ -36,10 +42,19 @@ actual fun loadGameConfig(stem: String): GameConfig {
     Regex(""""keypad_visible"\s*:\s*(true|false)""").find(raw)?.let {
         cfg.keypadVisible = it.groupValues[1] == "true"
     }
+    Regex(""""transparent_color_key"\s*:\s*"([^"]*)"""").find(raw)?.let {
+        cfg.transparentColorKey = it.groupValues[1]
+    }
+    Regex(""""phone_type"\s*:\s*"([^"]*)"""").find(raw)?.let {
+        cfg.phoneType = it.groupValues[1].ifBlank { "default" }
+    }
+    Regex(""""softkey_swap"\s*:\s*(true|false)""").find(raw)?.let {
+        cfg.softkeySwap = it.groupValues[1] == "true"
+    }
     return cfg
 }
 actual fun saveGameConfig(stem: String, config: GameConfig): Boolean {
-    val json = """{"resolution":"${config.resolution}","keypad_layout":"${config.keypadLayout}","keypad_visible":${config.keypadVisible}}"""
+    val json = """{"resolution":"${config.resolution}","keypad_layout":"${config.keypadLayout}","keypad_visible":${config.keypadVisible},"transparent_color_key":"${config.transparentColorKey}","phone_type":"${config.phoneType}","softkey_swap":${config.softkeySwap}}"""
     localStorage.setItem("j2me.cfg.$stem", json)
     return true
 }

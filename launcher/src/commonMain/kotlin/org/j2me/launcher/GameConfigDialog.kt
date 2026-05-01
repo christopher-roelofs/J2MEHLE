@@ -35,12 +35,21 @@ fun GameConfigDialog(
     layouts: List<String>,
     onDismiss: () -> Unit,
 ) {
-    val stem = jarStem(entry.jarPath)
+    val stem = gameStem(entry)
     val initial = remember(stem) { loadGameConfig(stem) }
 
     var resolution by remember { mutableStateOf(initial.resolution) }
-    var layout by remember { mutableStateOf(initial.keypadLayout) }
+    // Empty saved layout (first time, or user wiped it) → pre-select the
+    // first discovered layout instead of leaving the dropdown blank. The
+    // runtime makes the same choice (index 0 of scan_layouts), so this
+    // keeps the dialog and the cycle button in sync.
+    var layout by remember {
+        mutableStateOf(initial.keypadLayout.ifEmpty { layouts.firstOrNull().orEmpty() })
+    }
     var visible by remember { mutableStateOf(initial.keypadVisible) }
+    var transparentKey by remember { mutableStateOf(initial.transparentColorKey) }
+    var phoneType by remember { mutableStateOf(initial.phoneType) }
+    var softkeySwap by remember { mutableStateOf(initial.softkeySwap) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -59,6 +68,45 @@ fun GameConfigDialog(
                     Text("Show keypad on launch", Modifier.weight(1f))
                     Switch(checked = visible, onCheckedChange = { visible = it })
                 }
+                Spacer(Modifier.height(12.dp))
+                LabeledField("Transparent color (PNG fallback)") {
+                    DropdownPicker(
+                        selected = TRANSPARENT_COLOR_OPTIONS
+                            .firstOrNull { it.value.equals(transparentKey, ignoreCase = true) }
+                            ?.label
+                            ?: "Magic pink",
+                        options = TRANSPARENT_COLOR_OPTIONS.map { it.label },
+                    ) { label ->
+                        transparentKey = TRANSPARENT_COLOR_OPTIONS
+                            .firstOrNull { it.label == label }
+                            ?.value
+                            ?: "0xFF00FF"
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                LabeledField("Phone type") {
+                    DropdownPicker(
+                        selected = PHONE_TYPE_OPTIONS
+                            .firstOrNull { it.value == phoneType }
+                            ?.label ?: "Default",
+                        options = PHONE_TYPE_OPTIONS.map { it.label },
+                    ) { label ->
+                        phoneType = PHONE_TYPE_OPTIONS
+                            .firstOrNull { it.label == label }
+                            ?.value ?: "default"
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Swap softkeys")
+                        Text(
+                            "For games (e.g. Anno 1503) that read LEFT=-7 / RIGHT=-6.",
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                    Switch(checked = softkeySwap, onCheckedChange = { softkeySwap = it })
+                }
             }
         },
         confirmButton = {
@@ -67,8 +115,14 @@ fun GameConfigDialog(
                     stem,
                     GameConfig(
                         resolution.trim().ifEmpty { "auto" },
-                        layout.trim().ifEmpty { "minimal" },
+                        // Empty layout = let runtime use whatever index 0 is
+                        // after scanning. Don't burn a hardcoded fallback name
+                        // here — the runtime drops back to the first layout.
+                        layout.trim(),
                         visible,
+                        transparentKey.trim().ifEmpty { "0xFF00FF" },
+                        phoneType.trim().ifEmpty { "default" },
+                        softkeySwap,
                     ),
                 )
                 onDismiss()
@@ -79,6 +133,30 @@ fun GameConfigDialog(
         },
     )
 }
+
+// Magic pink is the de-facto Nokia / Gameloft / Sony Ericsson convention,
+// and just about every J2ME title that relies on a colour key uses it.
+// "Off" is the escape hatch for games whose art genuinely contains opaque
+// 0xFF00FF as a visible colour.
+private data class TransparentColorOption(val label: String, val value: String)
+private val TRANSPARENT_COLOR_OPTIONS = listOf(
+    TransparentColorOption("Magic pink (0xFF00FF)", "0xFF00FF"),
+    TransparentColorOption("Off",                   "off"),
+)
+
+// Vendor profiles. The runtime maps each to a microedition.platform string
+// the game reads via System.getProperty, plus a SDL→MIDP key code table
+// (so e.g. a Sony Ericsson title's d-pad keymap matches what its bytecode
+// actually checks for). Mirrors the dropdown freej2me-plus exposes.
+private data class PhoneTypeOption(val label: String, val value: String)
+private val PHONE_TYPE_OPTIONS = listOf(
+    PhoneTypeOption("Default",         "default"),
+    PhoneTypeOption("Nokia",           "nokia"),
+    PhoneTypeOption("Sony Ericsson",   "sony-ericsson"),
+    PhoneTypeOption("Samsung",         "samsung"),
+    PhoneTypeOption("Motorola",        "motorola"),
+    PhoneTypeOption("MIDP1",           "midp1"),
+)
 
 private val COMMON_RESOLUTIONS = listOf(
     "auto",
