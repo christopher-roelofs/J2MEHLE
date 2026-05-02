@@ -351,6 +351,14 @@ static SDL_Surface* gfx_surface(ObjRef gfx_ref) {
     return Display::instance().screen();  // default: main screen
 }
 
+// Exposed for m3g_natives.cpp's bindTarget — when a game does
+// g3d.bindTarget(offscreenGraphics), M3G must render into the offscreen
+// Image's pixels (not the live screen) so the subsequent
+// drawImage(offscreenImage, …) shows the rendered 3D content.
+SDL_Surface* surface_for_graphics(ObjRef gfx_ref) {
+    return gfx_surface(gfx_ref);
+}
+
 static uint32_t gfx_color(ObjRef gfx_ref) {
     auto it = g_colors.find(gfx_ref);
     return it != g_colors.end() ? it->second : 0xFF000000u;

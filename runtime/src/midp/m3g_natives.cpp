@@ -227,16 +227,21 @@ void register_m3g_natives(VM& vm, const JarFile& jar) {
             f.push_ref(g3d);
         });
 
-    auto bind_screen_target = []() {
-        // Route M3G into the SDL screen surface so its output composites with
-        // our 2D pipeline. Without this M3G renders into the default GL
-        // backbuffer that SDL_Renderer never presents — visible as ghosting
-        // because the 2D layer paints over partial GL output each frame.
+    extern SDL_Surface* surface_for_graphics(ObjRef gfx_ref);
+    auto bind_target_for = [](ObjRef gfx_ref) {
+        // M3G binds whichever surface the passed Graphics is drawing into.
+        // For a screen Graphics that's our SDL screen surface; for an
+        // offscreen Graphics (Image.getGraphics()) it's that image's pixel
+        // backing. Bejeweled Twist renders the gem board into an offscreen
+        // Image, then drawImage's it inside the menu ring — binding the
+        // screen unconditionally meant the offscreen Image stayed black
+        // and the gem board never appeared.
         if (!g_render_context) ensure_render_context();
         if (!g_render_context) return;
         Display& d = Display::instance();
         if (!d.is_open()) d.open(d.width(), d.height());
-        SDL_Surface* surf = d.screen();
+        SDL_Surface* surf = surface_for_graphics(gfx_ref);
+        if (!surf) surf = d.screen();
         if (!surf || !surf->pixels) return;
         // ARGB8888 surface — in little-endian memory order that's BGRA bytes,
         // matching M3G_BGRA8.
@@ -251,17 +256,17 @@ void register_m3g_natives(VM& vm, const JarFile& jar) {
 
     vm.register_native("javax/microedition/m3g/Graphics3D",
         "bindTarget", "(Ljava/lang/Object;)V",
-        [bind_screen_target](VM&, Frame&, std::span<Slot>) {
+        [bind_target_for](VM&, Frame&, std::span<Slot> args) {
             M3G_TRACE("Graphics3D.bindTarget(Object)");
             j2me_m3g_make_current();
-            bind_screen_target();
+            bind_target_for(args[1].as_ref());
         });
     vm.register_native("javax/microedition/m3g/Graphics3D",
         "bindTarget", "(Ljava/lang/Object;ZI)V",
-        [bind_screen_target](VM&, Frame&, std::span<Slot>) {
+        [bind_target_for](VM&, Frame&, std::span<Slot> args) {
             M3G_TRACE("Graphics3D.bindTarget(Object,Z,I)");
             j2me_m3g_make_current();
-            bind_screen_target();
+            bind_target_for(args[1].as_ref());
         });
     vm.register_native("javax/microedition/m3g/Graphics3D",
         "releaseTarget", "()V",
@@ -975,6 +980,7 @@ void register_m3g_natives(VM& vm, const JarFile& jar) {
     vm.register_native("javax/microedition/m3g/Graphics3D",
         "setViewport", "(IIII)V",
         [](VM&, Frame&, std::span<Slot> args) {
+            M3G_TRACE("Graphics3D.setViewport");
             if (!g_render_context) return;
             m3gSetViewport(g_render_context, args[1].as_int(), args[2].as_int(),
                            args[3].as_int(), args[4].as_int());
