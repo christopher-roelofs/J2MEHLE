@@ -167,7 +167,21 @@ bool eas_music_start(const std::vector<uint8_t>& bytes, int loops) {
 // Call from Java-thread context (e.g. Thread.yield's native). The audio
 // thread can't safely call into the interpreter, so it just flips the
 // atomic and the next yield drains it.
+//
+// Set J2ME_DISABLE_EOM=1 to skip dispatch entirely — useful when a game's
+// listener callback re-enters Player methods reentrantly from inside the
+// yield and deadlocks (Spore Origins on Android, post-music-end + collision
+// sound). Default: dispatch enabled.
 void drain_pending_player_events(VM& v) {
+    // Default: skip dispatch — Spore Origins (Android) deadlocks when the
+    // listener callback re-enters Player methods from inside a yield. Enable
+    // with J2ME_ENABLE_EOM=1 only for games that genuinely chain music via
+    // EOM (Harry Potter 3 per J2ME-Loader 12a05b7). The audio queue is
+    // still drained so stale refs don't accumulate.
+    if (!std::getenv("J2ME_ENABLE_EOM")) {
+        g_eas_eom_pending.store(NULL_REF, std::memory_order_release);
+        return;
+    }
     ObjRef ref = g_eas_eom_pending.exchange(NULL_REF, std::memory_order_acq_rel);
     if (ref == NULL_REF) return;
     // MMAPI Player path

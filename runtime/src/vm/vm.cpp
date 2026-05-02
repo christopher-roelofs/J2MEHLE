@@ -491,9 +491,16 @@ void VM::run(const std::string& midlet_class) {
         fprintf(stderr, "[bootstrap] event-pump: thread_klass=%p yield_m=%p\n",
                 (void*)thread_klass, (void*)yield_m);
         if (yield_m) {
+            // 100 ms instead of 15 ms: this loop only needs to drain SDL
+            // events + dispatch keyPressed to whatever Displayable is
+            // current. At 15 ms it cycled ~66×/sec sem_post/sem_wait pairs
+            // on Android's pthread-backed cooperative scheduler, which
+            // competed with the game's worker thread for CPU and starved
+            // its paint loop (Spore came up white on Android). 10 Hz is
+            // plenty for menu screens that just wait on user input.
             while (true) {
                 invoke(yield_m, thread_klass, std::vector<Slot>{});
-                scheduler.sleep_current(15);
+                scheduler.sleep_current(100);
             }
         } else {
             fprintf(stderr, "[bootstrap] no Thread.yield — exiting\n");
