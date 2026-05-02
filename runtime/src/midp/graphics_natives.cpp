@@ -2009,21 +2009,6 @@ void register_graphics_natives(VM& vm, const JarFile& jar) {
             SDL_UnlockSurface(src);
         });
 
-    // Image.getGraphics() — mutable image → get a Graphics for it
-    vm.register_native("javax/microedition/lcdui/Image",
-        "getGraphics", "()Ljavax/microedition/lcdui/Graphics;",
-        [](VM& v, Frame& f, std::span<Slot> args) {
-            ObjRef img = args[0].as_ref();
-            auto it = g_images.find(img);
-            if (it == g_images.end()) { f.push_ref(NULL_REF); return; }
-
-            ClassDef* gfxKlass = v.loader().find_or_stub("javax/microedition/lcdui/Graphics");
-            ObjRef gfxRef = v.heap().alloc_object(gfxKlass, 0);
-            g_gfx_surf[gfxRef] = it->second;
-            g_colors[gfxRef]   = 0xFF000000u;
-            f.push_ref(gfxRef);
-        });
-
     // ── GameCanvas / Canvas ───────────────────────────────────────────────────
 
     vm.register_native("javax/microedition/lcdui/game/GameCanvas",
