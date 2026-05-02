@@ -298,6 +298,14 @@ bool Display::flush() {
                 std::chrono::steady_clock::now().time_since_epoch()).count();
             if (now_ms - m_wall_start_ms >= m_max_run_ms) return false;
         }
+        // J2ME_DUMP_FRAMES still works in headless — useful for capturing
+        // a transition sequence frame-by-frame without opening a window.
+        if (const char* dir = std::getenv("J2ME_DUMP_FRAMES"); dir && m_screen) {
+            static int frame_n = 0;
+            char path[512];
+            std::snprintf(path, sizeof(path), "%s/frame_%06d.bmp", dir, frame_n++);
+            SDL_SaveBMP(m_screen, path);
+        }
         if (m_tick_ms) SDL_Delay(m_tick_ms);
         return true;
     }
