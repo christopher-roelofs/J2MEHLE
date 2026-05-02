@@ -63,6 +63,12 @@ std::atomic<ObjRef>    g_eas_eom_pending{NULL_REF};
 // thread never touches the listener map — it only flips g_eas_eom_pending.
 std::unordered_map<ObjRef, ObjRef> g_player_listeners;
 
+// Same shape for Nokia Sound. Sound.setSoundListener stores the listener;
+// drain dispatches SoundListener.soundStateChanged(sound, SOUND_STOPPED=1)
+// when EAS finishes a non-looping clip. g_eas_active_player carries either
+// kind of ref; drain looks up both maps and fires whichever matches.
+std::unordered_map<ObjRef, ObjRef> g_nokia_sound_listeners;
+
 void eas_music_hook(void* /*udata*/, Uint8* out, int out_len) {
     std::memset(out, 0, out_len);
     EasMusicState* st = g_eas_music.get();
@@ -155,33 +161,59 @@ bool eas_music_start(const std::vector<uint8_t>& bytes, int loops) {
 
 }  // namespace
 
-// Drain a pending EAS end-of-media notification and dispatch
-// PlayerListener.playerUpdate(player, "endOfMedia", null). Call from Java-
-// thread context (e.g. Thread.yield's native, the bootstrap event-pump).
-// Cheap on the no-event path (one atomic load).
+// Drain a pending EAS end-of-media notification and dispatch:
+//   - PlayerListener.playerUpdate(player, "endOfMedia", null) for MMAPI Player
+//   - SoundListener.soundStateChanged(sound, SOUND_STOPPED=1) for Nokia Sound
+// Call from Java-thread context (e.g. Thread.yield's native). The audio
+// thread can't safely call into the interpreter, so it just flips the
+// atomic and the next yield drains it.
 void drain_pending_player_events(VM& v) {
-    ObjRef p = g_eas_eom_pending.exchange(NULL_REF, std::memory_order_acq_rel);
-    if (p == NULL_REF) return;
-    auto it = g_player_listeners.find(p);
-    if (it == g_player_listeners.end()) return;
-    ObjRef listener = it->second;
-    if (listener == NULL_REF) return;
-    HeapObject* lobj = v.heap().deref(listener);
-    if (!lobj || !lobj->klass) return;
-    MethodDef* update = lobj->klass->resolve_virtual(
-        "playerUpdate",
-        "(Ljavax/microedition/media/Player;Ljava/lang/String;Ljava/lang/Object;)V");
-    if (!update) return;
-    ObjRef event = v.new_string("endOfMedia");
-    try {
-        v.invoke(update, lobj->klass, std::vector<Slot>{
-            Slot::from_ref(listener),
-            Slot::from_ref(p),
-            Slot::from_ref(event),
-            Slot::from_ref(NULL_REF),
-        });
-    } catch (const QuitRequest&) { throw; }
-    catch (...) {}
+    ObjRef ref = g_eas_eom_pending.exchange(NULL_REF, std::memory_order_acq_rel);
+    if (ref == NULL_REF) return;
+    // MMAPI Player path
+    if (auto it = g_player_listeners.find(ref); it != g_player_listeners.end()
+        && it->second != NULL_REF) {
+        ObjRef listener = it->second;
+        HeapObject* lobj = v.heap().deref(listener);
+        if (lobj && lobj->klass) {
+            MethodDef* update = lobj->klass->resolve_virtual(
+                "playerUpdate",
+                "(Ljavax/microedition/media/Player;Ljava/lang/String;Ljava/lang/Object;)V");
+            if (update) {
+                ObjRef event = v.new_string("endOfMedia");
+                try {
+                    v.invoke(update, lobj->klass, std::vector<Slot>{
+                        Slot::from_ref(listener),
+                        Slot::from_ref(ref),
+                        Slot::from_ref(event),
+                        Slot::from_ref(NULL_REF),
+                    });
+                } catch (const QuitRequest&) { throw; }
+                catch (...) {}
+            }
+        }
+    }
+    // Nokia Sound path
+    if (auto it = g_nokia_sound_listeners.find(ref);
+        it != g_nokia_sound_listeners.end() && it->second != NULL_REF) {
+        ObjRef listener = it->second;
+        HeapObject* lobj = v.heap().deref(listener);
+        if (lobj && lobj->klass) {
+            MethodDef* changed = lobj->klass->resolve_virtual(
+                "soundStateChanged",
+                "(Lcom/nokia/mid/sound/Sound;I)V");
+            if (changed) {
+                try {
+                    v.invoke(changed, lobj->klass, std::vector<Slot>{
+                        Slot::from_ref(listener),
+                        Slot::from_ref(ref),
+                        Slot::from_int(1 /* SOUND_STOPPED */),
+                    });
+                } catch (const QuitRequest&) { throw; }
+                catch (...) {}
+            }
+        }
+    }
 }
 
 // ─── UTF-8 ↔ character-index helpers ─────────────────────────────────────────
@@ -5094,7 +5126,14 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
                 s.buf.size() > 1 ? s.buf[1] : 0,
                 s.buf.size() > 2 ? s.buf[2] : 0,
                 s.buf.size() > 3 ? s.buf[3] : 0);
-            if (s.is_midi) eas_music_start(s.buf, loops);
+            if (s.is_midi) {
+                eas_music_start(s.buf, loops);
+                // Same EAS hook backs both MMAPI Player and Nokia Sound;
+                // mark this Sound as the current EOM target so the audio
+                // thread's eos flag dispatches to its SoundListener.
+                g_eas_active_player = args[0].as_ref();
+                g_eas_eom_pending.store(NULL_REF, std::memory_order_release);
+            }
             else if (s.music) Mix_PlayMusic(s.music, loops);
             else if (s.chunk)
                 it->second.channel = Mix_PlayChannel(-1, s.chunk, loops);
@@ -5106,6 +5145,18 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
             if (it->second.is_midi) eas_music_stop();
             else if (it->second.music) Mix_HaltMusic();
             else if (it->second.channel >= 0) Mix_HaltChannel(it->second.channel);
+        });
+    // Nokia Sound.setSoundListener — store for SOUND_STOPPED dispatch on EOM.
+    // Without this the listener was auto-stubbed as a no-op and games that
+    // chain music tracks via the listener (Harry Potter 3 per J2ME-Loader
+    // commit 12a05b7) silently stop after the first clip.
+    vm.register_native("com/nokia/mid/sound/Sound",
+        "setSoundListener", "(Lcom/nokia/mid/sound/SoundListener;)V",
+        [](VM&, Frame&, std::span<Slot> args) {
+            ObjRef sound    = args[0].as_ref();
+            ObjRef listener = args[1].as_ref();
+            if (listener == NULL_REF) g_nokia_sound_listeners.erase(sound);
+            else                      g_nokia_sound_listeners[sound] = listener;
         });
 
     // VideoControl — MIDP 2.1 MMAPI. We don't decode video, so stub all the
