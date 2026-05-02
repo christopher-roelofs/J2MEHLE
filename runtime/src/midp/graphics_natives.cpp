@@ -1446,6 +1446,10 @@ void register_graphics_natives(VM& vm, const JarFile& jar) {
             SDL_Surface* src = it->second;
             SDL_Surface* dst = gfx_surface(gfx);
             auto t = gfx_tx(gfx);
+            if (std::getenv("J2ME_TRACE_DRAW"))
+                std::fprintf(stderr, "[draw] drawImage img=%u (%dx%d) at (%d,%d) anchor=0x%x dst=%p\n",
+                             (unsigned)img, src ? src->w : 0, src ? src->h : 0,
+                             x + t.x, y + t.y, anchor, (void*)dst);
             // MIDP anchors: HCENTER=1, VCENTER=2, RIGHT=8, BOTTOM=32, BASELINE=64
             if (anchor & 1)  x -= src->w / 2;
             if (anchor & 8)  x -= src->w;
