@@ -2226,6 +2226,19 @@ void register_graphics_natives(VM& vm, const JarFile& jar) {
         g_gfx_surf[gfxRef] = d.screen();
         g_colors[gfxRef]   = 0xFF000000u;
 
+        // MIDP 2.0 spec: "the contents of the off-screen buffer are
+        // unspecified before paint() is called." Some implementations
+        // (freej2me, j2me-loader) clear the buffer each frame; preserving
+        // it caused trail-style artifacts in animations that paint only
+        // the new position each frame (Bejeweled Twist's slide-in menu).
+        // Match the clearing convention here. Opt out via
+        // J2ME_PRESERVE_BACKBUFFER=1 for the rare game that genuinely
+        // relies on persistence.
+        if (!std::getenv("J2ME_PRESERVE_BACKBUFFER")) {
+            SDL_Surface* s = d.screen();
+            if (s) SDL_FillRect(s, nullptr, 0xFF000000u);
+        }
+
         // Call paint(Graphics) on the canvas
         MethodDef* paint = canvas_obj->klass->resolve_virtual(
             "paint", "(Ljavax/microedition/lcdui/Graphics;)V");
