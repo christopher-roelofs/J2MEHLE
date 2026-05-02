@@ -4,27 +4,64 @@
     <uses-feature android:glEsVersion="0x00020000" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="true" />
 
+    <!-- All-files access. Android 11+ scoped storage means SAF is the only
+         "supported" way to scan an arbitrary user folder, but the system
+         externalstorage DocumentsProvider on Pixel/Android 15 caches its
+         directory listings (and even file content) so aggressively that
+         deleted files keep appearing. The ContentResolver.refresh() call
+         is rejected (returns false) and openInputStream succeeds on
+         phantoms, so there is no SAF-side workaround. With this permission
+         the launcher reads the user's library via java.io.File against
+         the actual filesystem — same mechanism the Files app uses — so
+         what shows in the launcher matches what's really in the folder.
+         Note: Google Play restricts apps that ship MANAGE_EXTERNAL_STORAGE
+         and requires a justification at submission. -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+
     <application
         android:label="J2ME"
         android:allowBackup="true"
         android:hasCode="true"
         android:hardwareAccelerated="true"
         android:largeHeap="true"
-        android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+        android:theme="@android:style/Theme.Material.NoActionBar">
 
-        <!-- SDLActivity spins up the native thread that calls main().
-             We subclass it to pre-extract bundled assets and set HOME. -->
+        <!-- LauncherActivity (from the launcher AAR) is the entry point. It
+             scans the user's SAF-picked library, lists JARs, and starts
+             J2meActivity with EXTRA_JAR_PATH + EXTRA_MIDLET_CLASS extras when
+             the user taps a game. We attach the LAUNCHER intent-filter here;
+             the launcher library's manifest only declares the activity. -->
         <activity
-            android:name="com.j2me.runtime.J2meActivity"
+            android:name="org.j2me.launcher.LauncherActivity"
             android:label="J2ME"
-            android:configChanges="keyboardHidden|orientation|screenSize|screenLayout|uiMode"
-            android:screenOrientation="sensorLandscape"
-            android:launchMode="singleTask"
-            android:exported="true">
+            android:exported="true"
+            android:theme="@android:style/Theme.Material.NoActionBar"
+            android:configChanges="keyboardHidden|orientation|screenSize|screenLayout|uiMode">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+        </activity>
+
+        <!-- SDLActivity spins up the native thread that calls main(). We
+             subclass it to pre-extract bundled assets and set HOME. Started
+             only by LauncherActivity (no intent-filter, not exported).
+
+             Runs in a separate :runtime process. SDLActivity's static state
+             (mSingleton, mAudioTrack, the VM / heap singletons in libmain.so)
+             doesn't survive a back-press cleanly — second launch reads dirty
+             globals and hangs. Kill the :runtime process on every game exit
+             (see J2meActivity.onDestroy) so each game gets a fresh JVM. -->
+        <activity
+            android:name="com.j2me.runtime.J2meActivity"
+            android:label="J2ME"
+            android:process=":runtime"
+            android:configChanges="keyboardHidden|orientation|screenSize|screenLayout|uiMode"
+            android:screenOrientation="sensorLandscape"
+            android:launchMode="singleTask"
+            android:taskAffinity="com.j2me.runtime.game"
+            android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+            android:exported="false">
             <meta-data android:name="android.app.lib_name" android:value="main" />
         </activity>
 

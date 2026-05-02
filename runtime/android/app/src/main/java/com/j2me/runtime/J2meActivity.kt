@@ -2,10 +2,12 @@ package com.j2me.runtime
 
 import android.os.Build
 import android.os.Bundle
+import android.os.Process
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import kotlin.system.exitProcess
 import org.libsdl.app.SDLActivity
 
 /**
@@ -29,6 +31,24 @@ class J2meActivity : SDLActivity() {
         // Exported before the native thread starts — SDL_main reads these.
         System.setProperty("j2me.files_dir", filesDir.absolutePath)
         System.setProperty("j2me.assets_ready", "false")
+
+        // Launcher → runtime handoff: the launcher copies the picked JAR
+        // into filesDir/games/<stem>.jar and starts us with these extras.
+        // android_platform.cpp's bootstrap reads them via System.getProperty
+        // and uses them in place of args.cfg when present.
+        intent.getStringExtra("com.j2me.runtime.JAR_PATH")?.let {
+            System.setProperty("j2me.jar_path", it)
+        }
+        intent.getStringExtra("com.j2me.runtime.MIDLET_CLASS")?.let {
+            System.setProperty("j2me.midlet_class", it)
+        }
+        intent.getStringExtra("com.j2me.runtime.RESOLUTION")?.let {
+            System.setProperty("j2me.resolution", it)
+        }
+        intent.getStringExtra("com.j2me.runtime.GAME_STEM")?.let {
+            System.setProperty("j2me.game_stem", it)
+        }
+
         super.onCreate(savedInstanceState)
 
         // Render edge-to-edge under the nav bar / cutout. Without this, SDL
@@ -44,6 +64,18 @@ class J2meActivity : SDLActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) hideSystemBars()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        // SDLActivity holds onto static refs (mSingleton, the audio track,
+        // the GL surface), and our libmain.so has its own program-lifetime
+        // singletons (VM, heap, EAS engine, SDL_mixer device). Re-creating
+        // J2meActivity in the same process picks those up dirty and hangs.
+        // We're in our own :runtime process, so kill it — Android resurrects
+        // a fresh process the next time the user taps a game.
+        Process.killProcess(Process.myPid())
+        exitProcess(0)
     }
 
     @Suppress("DEPRECATION")

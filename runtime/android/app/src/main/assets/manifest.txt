@@ -1,3 +1,4 @@
+TimGM6mb.sf2
 args.cfg
 fonts/DejaVuSans-Bold.ttf
 fonts/DejaVuSans.ttf
@@ -5,7 +6,6 @@ fonts/DejaVuSansMono-Bold.ttf
 fonts/DejaVuSansMono.ttf
 fonts/fa-solid-900.ttf
 games/.keep
-games/spore.jar
 keypad/default/arrow-down-left.png
 keypad/default/arrow-down-right.png
 keypad/default/arrow-down.png
@@ -32,5 +32,7 @@ keypad/default/soft-right.png
 keypad/default/start.png
 keypad/default/toggle-hide.png
 keypad/default/toggle-show.png
+keypad/layouts/default/layout.json
 keypad/layouts/minimal/layout.json
 keypad/layouts/numpad/layout.json
+timidity.cfg

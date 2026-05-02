@@ -1,46 +1,37 @@
 package org.j2me.launcher
 
-import android.content.Intent
-import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.activity.result.ActivityResultLauncher
-import androidx.activity.result.contract.ActivityResultContracts
-import kotlinx.coroutines.CompletableDeferred
+import androidx.compose.runtime.mutableStateOf
 
 /**
- * Hosts the Compose launcher UI. Owns the SAF directory-picker
- * ActivityResultLauncher; the picker is invoked from a coroutine in
- * [pickDirectory] (commonMain Platform.kt) which awaits the deferred
- * result this activity completes.
+ * Hosts the Compose launcher UI. We no longer use the system Storage
+ * Access Framework — with MANAGE_EXTERNAL_STORAGE granted we can read
+ * the filesystem directly, and the SAF picker has cache issues that
+ * show deleted files. Instead the launcher renders its own folder
+ * picker via [pickerRequest]; pickDirectory (commonMain Platform.kt)
+ * flips this state on, the Compose UI shows the picker, and the
+ * picker dismisses by writing the chosen path back through the
+ * [pickerRequest.complete] callback.
  */
 class LauncherActivity : ComponentActivity() {
 
-    private lateinit var dirPicker: ActivityResultLauncher<Uri?>
-    private var pendingPick: CompletableDeferred<String?>? = null
+    /** When non-null, the launcher UI shows a folder-picker dialog
+     *  rooted at the current value's `start` path. The dialog completes
+     *  by invoking `complete(path)` (or `complete(null)` on cancel). */
+    val pickerRequest = mutableStateOf<PickerRequest?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Route the launcher's home dir at the app's filesDir so JvmGameConfigIo
-        // can write next to the runtime's expected layout. The native runtime
-        // (J2meActivity in runtime/android) sets the same property to the same
-        // path on its side.
-        System.setProperty("j2me.home", filesDir.absolutePath + "/j2me")
+        // Route the launcher's "home" at filesDir/.j2me — the same path the
+        // native runtime resolves $HOME/.j2me to (HOME=filesDir on Android).
+        // Without the leading dot the launcher and runtime would write to
+        // sibling directories and per-game configs wouldn't reach the runtime.
+        System.setProperty("j2me.home", filesDir.absolutePath + "/.j2me")
 
         ActivityHolder.current = this
-
-        dirPicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-            if (uri != null) {
-                contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
-                )
-            }
-            pendingPick?.complete(uri?.toString())
-            pendingPick = null
-        }
 
         setContent { LauncherApp() }
     }
@@ -49,14 +40,14 @@ class LauncherActivity : ComponentActivity() {
         if (ActivityHolder.current === this) ActivityHolder.current = null
         super.onDestroy()
     }
-
-    internal suspend fun pickDirectoryInternal(): String? {
-        val deferred = CompletableDeferred<String?>()
-        pendingPick = deferred
-        dirPicker.launch(null)
-        return deferred.await()
-    }
 }
+
+/** A pending folder-picker request — owned by [LauncherActivity] state, read by
+ *  the Compose UI to know whether to show the picker dialog. */
+data class PickerRequest(
+    val start: String,
+    val complete: (String?) -> Unit,
+)
 
 /**
  * Bridge between the Activity (which owns the SAF launcher) and the

@@ -2,21 +2,27 @@ import org.jetbrains.compose.desktop.application.dsl.TargetFormat
 import org.jetbrains.kotlin.gradle.ExperimentalWasmDsl
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
+// Plugin versions resolve from the consuming build's plugins block. When
+// this module participates in runtime/android's composite build the versions
+// come from runtime/android/build.gradle.kts; when it builds standalone the
+// versions come from launcher/settings.gradle.kts plugin management.
 plugins {
-    kotlin("multiplatform") version "2.0.21"
-    id("com.android.application") version "8.5.2"
-    id("org.jetbrains.compose") version "1.7.1"
-    id("org.jetbrains.kotlin.plugin.compose") version "2.0.21"
+    kotlin("multiplatform")
+    // Library, not application. The Android-flavoured launcher ships as part
+    // of the runtime APK (runtime/android consumes this module). Standalone
+    // "launcher only on Android" makes no sense — without the native runtime
+    // there's nothing to launch.
+    id("com.android.library")
+    id("org.jetbrains.compose")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 group = "org.j2me.launcher"
 version = "0.1.0"
 
-repositories {
-    mavenCentral()
-    maven("https://maven.pkg.jetbrains.space/public/p/compose/dev")
-    google()
-}
+// Repositories live in the consuming build's settings.gradle.kts (this module
+// is consumed by both runtime/android's build and its own standalone build;
+// both supply mavenCentral / google / compose-dev so we don't duplicate).
 
 kotlin {
     jvmToolchain(17)
@@ -103,11 +109,7 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "org.j2me.launcher"
         minSdk = 24
-        targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
     }
 
     sourceSets["main"].apply {

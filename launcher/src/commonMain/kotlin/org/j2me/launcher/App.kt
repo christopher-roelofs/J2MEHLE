@@ -63,6 +63,9 @@ fun LauncherApp(setLauncherVisible: (Boolean) -> Unit = {}) {
     MaterialTheme(colorScheme = darkColorScheme()) {
         Surface(color = MaterialTheme.colorScheme.background) {
             LauncherScreen(setLauncherVisible = setLauncherVisible)
+            // Platform-owned overlays (Android folder picker etc.). Rendered
+            // last so it sits above the launcher screen when present.
+            PickerHost()
         }
     }
 }
@@ -77,6 +80,13 @@ private fun LauncherScreen(setLauncherVisible: (Boolean) -> Unit) {
     var currentDir by remember { mutableStateOf(libraryDir) }
     var items by remember { mutableStateOf(emptyList<LibraryItem>()) }
     var scanning by remember { mutableStateOf(false) }
+    // Bump this to force the scan LaunchedEffect to re-run even when
+    // currentDir hasn't changed — Compose state assignment is
+    // value-equality, so `currentDir = currentDir` was a no-op. Also bumped
+    // when the user returns from the permission grant page so we re-check
+    // hasFileAccess() and re-scan.
+    var rescanTick by remember { mutableStateOf(0) }
+    val fileAccessGranted = remember(rescanTick) { hasFileAccess() }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
@@ -84,7 +94,7 @@ private fun LauncherScreen(setLauncherVisible: (Boolean) -> Unit) {
         currentDir = libraryDir
     }
 
-    LaunchedEffect(currentDir) {
+    LaunchedEffect(currentDir, rescanTick) {
         val dir = currentDir ?: return@LaunchedEffect
         scanning = true
         items = scanDir(dir)
@@ -139,7 +149,7 @@ private fun LauncherScreen(setLauncherVisible: (Boolean) -> Unit) {
                     }
                     IconButton(
                         enabled = currentDir != null && !scanning,
-                        onClick = { currentDir = currentDir },  // retrigger LaunchedEffect
+                        onClick = { rescanTick++ },
                     ) {
                         Icon(Icons.Default.Refresh, contentDescription = "Rescan")
                     }
@@ -149,6 +159,10 @@ private fun LauncherScreen(setLauncherVisible: (Boolean) -> Unit) {
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
             when {
+                !fileAccessGranted -> FileAccessPrompt(
+                    onGrant = { requestFileAccess() },
+                    onRecheck = { rescanTick++ },
+                )
                 libraryDir == null -> EmptyStatePrompt(onPick = {
                     scope.launch {
                         val picked = pickDirectory()
@@ -180,6 +194,47 @@ private fun LauncherScreen(setLauncherVisible: (Boolean) -> Unit) {
                         }
                     },
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FileAccessPrompt(onGrant: () -> Unit, onRecheck: () -> Unit) {
+    Column(
+        Modifier.fillMaxSize().padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Icon(
+            Icons.Default.Folder,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(64.dp),
+        )
+        Spacer(Modifier.height(16.dp))
+        Text(
+            "Allow file access",
+            style = MaterialTheme.typography.titleLarge,
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "Android's Storage Access Framework caches directory listings " +
+                "indefinitely on this device — deleted files keep showing " +
+                "up. Granting full file access lets the launcher read your " +
+                "library directly so it stays in sync with your file " +
+                "manager. Tap the button to open settings.",
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        Spacer(Modifier.height(20.dp))
+        Row {
+            androidx.compose.material3.FilledTonalButton(onClick = onGrant) {
+                Text("Open settings")
+            }
+            Spacer(Modifier.size(12.dp))
+            androidx.compose.material3.OutlinedButton(onClick = onRecheck) {
+                Text("I've granted it")
             }
         }
     }

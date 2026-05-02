@@ -136,6 +136,31 @@ AAssetManager* get_asset_manager() {
     return am;
 }
 
+// Look up a Java system property (e.g. "j2me.jar_path") via JNI. Returns the
+// empty string when the key is unset or JNI is unavailable. J2meActivity
+// stashes Intent extras into Java system properties before calling
+// super.onCreate(); that gives us a Java-friendly way to plumb launch
+// parameters into the native bootstrap without inventing a new JNI surface.
+std::string get_system_property(const char* key) {
+    JNIEnv* env = static_cast<JNIEnv*>(SDL_AndroidGetJNIEnv());
+    if (!env || !key) return {};
+    jclass sysCls = env->FindClass("java/lang/System");
+    if (!sysCls) { env->ExceptionClear(); return {}; }
+    jmethodID getProp = env->GetStaticMethodID(
+        sysCls, "getProperty", "(Ljava/lang/String;)Ljava/lang/String;");
+    if (!getProp) { env->ExceptionClear(); return {}; }
+    jstring jkey = env->NewStringUTF(key);
+    auto result = (jstring)env->CallStaticObjectMethod(sysCls, getProp, jkey);
+    env->DeleteLocalRef(jkey);
+    if (env->ExceptionCheck()) { env->ExceptionClear(); return {}; }
+    if (!result) return {};
+    const char* utf = env->GetStringUTFChars(result, nullptr);
+    std::string out = utf ? utf : "";
+    if (utf) env->ReleaseStringUTFChars(result, utf);
+    env->DeleteLocalRef(result);
+    return out;
+}
+
 } // namespace
 
 // Called from main.cpp under __ANDROID__ before argv is consumed.
@@ -184,13 +209,19 @@ extern "C" int j2me_android_bootstrap(const char* version_tag,
     setenv("J2ME_FONT_DIR",  (home / "fonts").c_str(), 1);
     setenv("J2ME_ASSET_DIR", home.c_str(), 1);
 
-    // SDL_mixer's timidity backend (music_timidity.c TIMIDITY_Open) checks
-    // TIMIDITY_CFG first via SDL_getenv — then falls back to absolute paths
-    // like /etc/timidity/freepats.cfg which don't exist on Android. Point
-    // it at the cfg we ship in APK assets; SDL_RWFromFile routes the
-    // relative path through AAssetManager so both the cfg and the TimGM6mb
-    // .sf2 it references resolve inside the APK.
-    setenv("TIMIDITY_CFG", "timidity.cfg", 1);
+    // SDL_mixer's timidity backend reads TIMIDITY_CFG to find its config,
+    // then opens referenced soundfonts. The bundled config uses `dir .` +
+    // `soundfont TimGM6mb.sf2` — but timidity opens soundfonts with stdio
+    // fopen(), so a relative path resolves against the process CWD (not
+    // $HOME, not AAssetManager), and Mix_PlayMusic returns rc=0 while
+    // producing pure silence. Synthesise an absolute-path config at boot.
+    {
+        fs::path cfg_path = home / "timidity.cfg";
+        std::ofstream cfg(cfg_path);
+        cfg << "dir " << home.string() << "\n"
+            << "soundfont TimGM6mb.sf2\n";
+        setenv("TIMIDITY_CFG", cfg_path.c_str(), 1);
+    }
 
     // SDL 2.30 defaults to OpenSLES on Android; on Pixel 7 / Android 15 the
     // OpenSLES AudioTrack path stops with 0 frames delivered. AAudio is
@@ -198,18 +229,36 @@ extern "C" int j2me_android_bootstrap(const char* version_tag,
     // SDL_HINT_AUDIODRIVER (consumed during SDL_InitAudio).
     setenv("SDL_AUDIODRIVER", "aaudio", 1);
 
-    // args.cfg — plain text, one field per line:
+    out_argv.clear();
+    out_argv.push_back("j2me");
+
+    // Launcher handoff: J2meActivity stashes the JAR path + MIDlet class
+    // from Intent extras into Java system properties before super.onCreate().
+    // When present, they override args.cfg so the user's library selection
+    // wins over any baked-in default.
+    std::string jar_prop    = get_system_property("j2me.jar_path");
+    std::string midlet_prop = get_system_property("j2me.midlet_class");
+    std::string res_prop    = get_system_property("j2me.resolution");
+    if (!jar_prop.empty() && !midlet_prop.empty()) {
+        LOGI("argv from launcher Intent extras");
+        out_argv.push_back(jar_prop);
+        out_argv.push_back(midlet_prop);
+        if (!res_prop.empty() && res_prop != "auto") out_argv.push_back(res_prop);
+        for (auto& s : out_argv) LOGI("  %s", s.c_str());
+        return (int)out_argv.size();
+    }
+
+    // No launcher extras → fall back to args.cfg (legacy single-game APK
+    // flow used during early bring-up). Plain text, one field per line:
     //   line 1: jar filename inside $HOME/games/
     //   line 2: MIDlet class (dotted)
     //   line 3: optional WxH  (blank line = auto)
     //   lines 4+ : extra raw arguments, one per line (e.g. --quiet, --bios)
-    out_argv.clear();
-    out_argv.push_back("j2me");
-
     fs::path args_path = home / "args.cfg";
     std::ifstream cfg(args_path);
     if (!cfg) {
-        LOGE("args.cfg not found at %s", args_path.c_str());
+        LOGE("no launcher extras and args.cfg not found at %s",
+             args_path.c_str());
         return 0;
     }
     std::string jar_name, midlet, res;

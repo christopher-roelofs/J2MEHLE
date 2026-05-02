@@ -53,21 +53,40 @@ actual fun samePath(a: String, b: String): Boolean = try {
 }
 
 actual fun discoverKeypadLayouts(): List<String> {
-    val runtime = LaunchRuntime.findRuntime() ?: return defaultLayouts()
-    val candidates = listOf(
-        runtime.parentFile?.parentFile?.resolve("assets/keypad/layouts"),
-        runtime.parentFile?.resolve("assets/keypad/layouts"),
+    // Locate runtime/assets/keypad/layouts/ relative to the j2me binary.
+    // No hardcoded fallback list — if we can't find the folder we return
+    // an empty list and the config-dialog dropdown shows nothing rather
+    // than offering names that may not exist on this install.
+    val runtime = LaunchRuntime.findRuntime()
+    val candidates = listOfNotNull(
+        runtime?.parentFile?.parentFile?.resolve("assets/keypad/layouts"),
+        runtime?.parentFile?.resolve("assets/keypad/layouts"),
         File("runtime/assets/keypad/layouts"),
     )
-    val dir = candidates.firstOrNull { it != null && it.isDirectory } ?: return defaultLayouts()
-    val found = dir.listFiles { f -> f.isDirectory && File(f, "layout.json").isFile }
-        ?.map { it.name }
-        ?.sorted()
+    val dir = candidates.firstOrNull { it.isDirectory } ?: return emptyList()
+    return dir.listFiles { f -> f.isDirectory && File(f, "layout.json").isFile }
+        ?.mapNotNull { folder ->
+            runCatching {
+                Regex(""""name"\s*:\s*"([^"]*)"""")
+                    .find(File(folder, "layout.json").readText())
+                    ?.groupValues?.get(1)
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { folder.name to it }
+            }.getOrNull()
+        }
+        ?.sortedWith(builtinFirst { it.first })
+        ?.map { it.second }
         .orEmpty()
-    return if (found.isEmpty()) defaultLayouts() else found
 }
 
-private fun defaultLayouts() = listOf("minimal", "numpad")
+actual fun gameStem(entry: GameEntry): String =
+    File(entry.jarPath).nameWithoutExtension
+
+actual fun hasFileAccess(): Boolean = true
+actual fun requestFileAccess() {}
+
+@androidx.compose.runtime.Composable
+actual fun PickerHost() { /* desktop uses Swing JFileChooser, no overlay */ }
 
 actual fun loadGameConfig(stem: String): GameConfig = loadGameConfigJvm(stem)
 actual fun saveGameConfig(stem: String, config: GameConfig): Boolean =

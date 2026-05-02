@@ -1,22 +1,20 @@
 package org.j2me.launcher
 
 import android.graphics.BitmapFactory
-import android.net.Uri
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.documentfile.provider.DocumentFile
+import java.io.File
+import java.io.FileInputStream
 import java.io.InputStream
 import java.util.jar.Manifest
 import java.util.zip.ZipInputStream
 
 /**
- * Android-side library scanner. Operates on SAF tree URIs rather than
- * filesystem paths because games may live under a user-picked folder that
- * the app has no direct fs access to (only ContentResolver).
- *
- * JARs are streamed via ContentResolver.openInputStream and parsed with
- * ZipInputStream — we can't use java.util.zip.ZipFile because it requires
- * a seekable filesystem File.
+ * Library scanner. With MANAGE_EXTERNAL_STORAGE granted we read the
+ * filesystem directly via java.io.File — no SAF DocumentsProvider, no
+ * stale cache, deletions show up immediately. The launcher path strings
+ * stored in shared prefs and passed through the launcher UI are
+ * absolute filesystem paths everywhere now.
  */
 
 internal fun decodeBitmapAndroid(bytes: ByteArray): ImageBitmap? {
@@ -27,46 +25,44 @@ internal fun decodeBitmapAndroid(bytes: ByteArray): ImageBitmap? {
     }
 }
 
-internal fun scanDirAndroid(treeUri: String): List<LibraryItem> {
-    val activity = ActivityHolder.current ?: return emptyList()
-    val dir = DocumentFile.fromTreeUri(activity, Uri.parse(treeUri)) ?: return emptyList()
+internal fun scanDirAndroid(path: String): List<LibraryItem> {
+    val dir = File(path)
     if (!dir.isDirectory) return emptyList()
 
-    val children = dir.listFiles()
-    val folders = children
-        .filter { it.isDirectory }
-        .sortedBy { (it.name ?: "").lowercase() }
-        .map { LibraryItem.Folder(it.uri.toString(), it.name ?: "?") }
+    val rawFiles = dir.listFiles()?.toList().orEmpty()
+    // Android's MediaStore "trash" renames files to .trashed-<ts>-<name>
+    // and keeps them on disk for ~30 days. The Files app hides those;
+    // we should too. Same for any dotfile / hidden file.
+    val files = rawFiles.filter { !it.name.startsWith(".") }
 
-    val games = children
-        .filter { it.isFile && (it.name ?: "").endsWith(".jar", ignoreCase = true) }
-        .mapNotNull { parseJarFromUri(it) }
+    val folders = files
+        .filter { it.isDirectory }
+        .sortedBy { it.name.lowercase() }
+        .map { LibraryItem.Folder(it.absolutePath, it.name) }
+
+    val games = files
+        .filter { it.isFile && it.name.endsWith(".jar", ignoreCase = true) }
+        .mapNotNull { parseJarFromFile(it) }
         .sortedBy { it.displayTitle.lowercase() }
         .map(LibraryItem::Game)
 
     return folders + games
 }
 
-private fun parseJarFromUri(doc: DocumentFile): GameEntry? {
-    val activity = ActivityHolder.current ?: return null
+private fun parseJarFromFile(file: File): GameEntry? {
     return try {
-        // First pass: pull manifest. We need a fresh stream because
-        // ZipInputStream is forward-only.
-        val (manifestText, iconPathRaw) = activity.contentResolver.openInputStream(doc.uri)
-            ?.use { readManifest(it) } ?: return null
-
+        val (manifestText, iconPathRaw) =
+            FileInputStream(file).use { readManifest(it) } ?: return null
         val midlet1 = parseManifestAttr(manifestText, "MIDlet-1") ?: return null
         val parts = midlet1.split(",", limit = 3).map { it.trim() }
         if (parts.size < 3) return null
         val (title, _, midletClass) = parts
-
         val iconPath = iconPathRaw?.takeIf { it.isNotBlank() }?.trimStart('/')
         val iconBytes = iconPath?.let { p ->
-            activity.contentResolver.openInputStream(doc.uri)?.use { extractEntry(it, p) }
+            FileInputStream(file).use { extractEntry(it, p) }
         }
-
         GameEntry(
-            jarPath = doc.uri.toString(),
+            jarPath = file.absolutePath,
             title = title,
             vendor = parseManifestAttr(manifestText, "MIDlet-Vendor"),
             version = parseManifestAttr(manifestText, "MIDlet-Version"),
@@ -87,7 +83,9 @@ private fun readManifest(input: InputStream): Pair<String, String?>? {
                 val bytes = zis.readBytes()
                 val manifest = Manifest(bytes.inputStream())
                 val sb = StringBuilder()
-                manifest.mainAttributes.forEach { (k, v) -> sb.append(k).append(": ").append(v).append("\n") }
+                manifest.mainAttributes.forEach { (k, v) ->
+                    sb.append(k).append(": ").append(v).append("\n")
+                }
                 val midlet1 = manifest.mainAttributes.getValue("MIDlet-1")
                 val iconPath = midlet1?.split(",", limit = 3)?.getOrNull(1)?.trim()
                 return sb.toString() to iconPath

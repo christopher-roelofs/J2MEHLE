@@ -20,6 +20,13 @@ cp -r "$RUNTIME/assets/keypad" "$ASSETS/keypad"
 # Vendored icon font.
 cp "$RUNTIME/third_party/fontawesome/fa-solid-900.ttf" "$ASSETS/fonts/"
 
+# Timidity soundfont + config — SDL2_mixer's MIDI backend reads these via
+# SDL_RWFromFile, which routes relative paths through AAssetManager (see
+# android_platform.cpp:188-193). Without them, MIDI playback comes up
+# silent on Android.
+cp "$RUNTIME/assets/audio/timidity.cfg" "$ASSETS/timidity.cfg"
+cp "$RUNTIME/assets/audio/TimGM6mb.sf2" "$ASSETS/TimGM6mb.sf2"
+
 # DejaVu — mandatory. Prefer system install; fall back to the vendored
 # copy under launcher/ if present.
 for f in DejaVuSans DejaVuSans-Bold DejaVuSansMono DejaVuSansMono-Bold; do
@@ -36,15 +43,10 @@ for f in DejaVuSans DejaVuSans-Bold DejaVuSansMono DejaVuSansMono-Bold; do
     cp "$src" "$ASSETS/fonts/$f.ttf"
 done
 
-# args.cfg — stub only if absent so the user's edits survive re-runs.
-if [[ ! -f "$ASSETS/args.cfg" ]]; then
-    cat > "$ASSETS/args.cfg" <<'EOF'
-game.jar
-com.example.MIDletClass
-240x320
-EOF
-    echo "[info] wrote default args.cfg — edit it to name your MIDlet"
-fi
+# args.cfg + bundled JAR are not packaged here — the launcher (LauncherActivity)
+# is the entry point and feeds JAR + MIDlet class to J2meActivity via Intent
+# extras. The runtime's args.cfg fallback is kept in android_platform.cpp for
+# backwards-compat, but no APK ships args.cfg by default.
 
 # Placeholder so assets/games/ gets packed even when empty.
 [[ -e "$ASSETS/games/.keep" ]] || : > "$ASSETS/games/.keep"

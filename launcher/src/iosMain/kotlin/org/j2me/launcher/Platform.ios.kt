@@ -21,7 +21,15 @@ actual suspend fun scanDir(path: String): List<LibraryItem> = emptyList()
 actual fun parentDir(path: String): String? = null
 actual fun leafName(path: String): String = path.substringAfterLast('/')
 actual fun samePath(a: String, b: String): Boolean = a == b
-actual fun discoverKeypadLayouts(): List<String> = listOf("minimal", "numpad")
+// No native runtime on iOS yet, so no layouts to enumerate. Empty list
+// makes the dropdown appear empty rather than promising names that don't
+// exist on this build.
+actual fun discoverKeypadLayouts(): List<String> = emptyList()
+actual fun gameStem(entry: GameEntry): String = jarStem(entry.jarPath)
+actual fun hasFileAccess(): Boolean = true
+actual fun requestFileAccess() {}
+@androidx.compose.runtime.Composable actual fun PickerHost() {}
+
 actual fun loadGameConfig(stem: String): GameConfig = GameConfig()
 actual fun saveGameConfig(stem: String, config: GameConfig): Boolean = false
 actual suspend fun launchGame(entry: GameEntry, hideLauncher: (Boolean) -> Unit) {

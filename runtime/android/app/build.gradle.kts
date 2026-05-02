@@ -99,4 +99,8 @@ android {
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
+    // Launcher (Compose) UI module — supplies LauncherActivity and the SAF
+    // game picker. The runtime APK is the only Android consumer; standalone
+    // launcher-on-Android makes no sense without the native runtime.
+    implementation(project(":launcher"))
 }
