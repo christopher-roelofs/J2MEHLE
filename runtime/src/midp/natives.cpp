@@ -936,8 +936,23 @@ void register_natives(VM& vm, const JarFile& jar) {
             s.pos += 2;
             if (s.pos + len > (int32_t)s.data.size())
                 throw JvmException{NULL_REF, "EOFException"};
-            // Modified UTF-8 is compatible enough with UTF-8 for most text
-            std::string str(reinterpret_cast<const char*>(s.data.data() + s.pos), len);
+            // Modified UTF-8 → standard UTF-8: collapse 0xC0 0x80 (the
+            // MUTF-8 encoding of U+0000) into a single 0x00. Bejeweled
+            // Twist's font alphabet table (/f) uses U+0000 as a glyph-row
+            // separator; without this, charAt indices were off-by-N
+            // and the menu rendered with garbled glyphs (offset chars).
+            std::string str;
+            str.reserve(len);
+            for (size_t j = 0; j < len; ++j) {
+                uint8_t b = (uint8_t)s.data[s.pos + j];
+                if (b == 0xC0 && j + 1 < len &&
+                    (uint8_t)s.data[s.pos + j + 1] == 0x80) {
+                    str.push_back('\0');
+                    ++j;
+                } else {
+                    str.push_back((char)b);
+                }
+            }
             s.pos += len;
             f.push_ref(v.new_string(str));
         });
