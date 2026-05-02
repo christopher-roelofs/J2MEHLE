@@ -33,8 +33,19 @@
 // The loader normalises both forms into the `codes` vector.
 struct ButtonDef {
     std::vector<int> codes;
-    std::string      image;
+    // Free-form label rendered inside the button. Buttons are always baked
+    // procedurally — coloured rect + label centered — there are no PNG
+    // assets. Standard layouts use Unicode arrows, digits, or short text
+    // (e.g. "↑", "5", "OK"), but any UTF-8 string works for custom layouts.
+    std::string      label;
     float            x = 0, y = 0, w = 0, h = 0;
+    // Where the button's y=0 is anchored. "keypad" (default) means below the
+    // top control row (toggle + cycle), so most layouts pack their buttons
+    // into the keypad area without colliding with the top controls. "strip"
+    // means the very top of the keypad strip, which lets a button sit in
+    // the top corners next to the toggle/cycle (their hit rects are centred,
+    // so the corners are free real-estate for labelled soft keys).
+    std::string      origin = "keypad";
 };
 
 // A layout is a reference coord space plus a list of buttons. Name is
@@ -164,17 +175,10 @@ private:
     };
 
     void rebuild();
-    // Build (or rebuild) a single button's sprite image. Called from
-    // rebuild() after the button's rect+label+code are set. Ownership of
-    // the returned surface transfers to the Button.
-    //
-    // If a PNG exists at <image_root>/<slug>.png it's loaded and scaled
-    // to fill the rect — source dimensions are not constrained, SDL
-    // stretches any size to the target. When no PNG is present we fall
-    // back to rendering the label glyph via TTF (the original path). The
-    // PNG-first design lets users drop in custom button art at any size.
-    SDL_Surface* bake_sprite(const SDL_Rect& r, int primary_code,
-                             const char* label) const;
+    // Build (or rebuild) a single button's sprite — coloured rect with
+    // a stroke + the label centred via TTF. No PNG assets; layouts ship
+    // labels as raw UTF-8 strings (Unicode arrows, digits, "OK", etc.).
+    SDL_Surface* bake_sprite(const SDL_Rect& r, const char* label) const;
     // Free any baked sprites. Safe to call on a fresh Overlay.
     void clear_sprites();
     // Live button render — used for the top control row whose glyph
@@ -211,12 +215,4 @@ private:
     // slightly-off tap still registers. Computed once in rebuild().
     SDL_Rect m_toggle_hit{0, 0, 0, 0};
     SDL_Rect m_layout_hit{0, 0, 0, 0};
-    // Pre-baked sprites for the two control buttons. Three possible
-    // images — toggle has two states (hide/show) and layout-cycle has
-    // one. Loaded lazily on first render(); resized to match the current
-    // rect if it changes.
-    mutable SDL_Surface* m_spr_toggle_hide = nullptr;
-    mutable SDL_Surface* m_spr_toggle_show = nullptr;
-    mutable SDL_Surface* m_spr_cycle       = nullptr;
-    mutable SDL_Rect     m_spr_ctrl_size{0, 0, 0, 0};
 };

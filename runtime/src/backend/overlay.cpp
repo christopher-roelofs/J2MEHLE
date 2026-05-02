@@ -1,6 +1,5 @@
 #include "overlay.hpp"
 
-#include <SDL_image.h>
 #include <SDL_ttf.h>
 
 #include <algorithm>
@@ -94,20 +93,42 @@ void draw_label(SDL_Surface* dst, const SDL_Rect& r, const char* text) {
     // Icon-font glyphs live at U+F000-U+F8FF (Private Use Area). In UTF-8
     // those all start with 0xEF. Anything else is regular text.
     bool is_icon = ((uint8_t)text[0] == 0xEF);
-    // Icons look best a bit smaller than the button (less visual weight
-    // than same-size text), but never below 12 px or they blur.
+    // Pick an initial size from the button height. Icons stay big-ish
+    // (visual weight); text starts smaller and may shrink further below.
     int px = is_icon
         ? std::max(12, (int)(r.h * 0.55))
         : std::max(10, (int)(r.h * 0.5));
-    TTF_Font* font = is_icon
-        ? get_icon_font(px)
-        : get_ttf_font(px, /*bold*/ true, /*mono*/ false);
-    // Fall back to the text font if the icon font didn't load (missing
-    // file, bundled wrong, etc.) — the PUA codepoint will render as a
-    // missing-glyph box but at least nothing crashes.
-    if (!font)
-        font = get_ttf_font(px, /*bold*/ true, /*mono*/ false);
+
+    auto load = [&](int size) {
+        TTF_Font* fnt = is_icon
+            ? get_icon_font(size)
+            : get_ttf_font(size, /*bold*/ true, /*mono*/ false);
+        if (!fnt) fnt = get_ttf_font(size, /*bold*/ true, /*mono*/ false);
+        return fnt;
+    };
+
+    TTF_Font* font = load(px);
     if (!font) return;
+
+    // Width-fit: text labels (LEFT / RIGHT / OK) are sized off the button
+    // height by default, but on narrow buttons (low-res games like the
+    // 128x128 Nokia S40 builds, where the strip-scaled button is ~32 px
+    // wide) the rendered text overflows the available width and gets
+    // clipped. Measure once and shrink iteratively until it fits, with a
+    // small horizontal padding.
+    if (!is_icon && r.w > 4) {
+        int max_w = r.w - 4;
+        int w_meas = 0, h_meas = 0;
+        while (px > 6 &&
+               TTF_SizeUTF8(font, text, &w_meas, &h_meas) == 0 &&
+               w_meas > max_w) {
+            px--;
+            TTF_Font* smaller = load(px);
+            if (!smaller) break;
+            font = smaller;
+        }
+    }
+
     SDL_Surface* txt = TTF_RenderUTF8_Blended(font, text, kLabel);
     if (!txt) return;
     SDL_Rect d{
@@ -123,39 +144,6 @@ void draw_label(SDL_Surface* dst, const SDL_Rect& r, const char* text) {
 bool rect_contains(const SDL_Rect& r, int x, int y) {
     return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
 }
-
-// Stable per-midp-code filenames. Used for both loading custom PNGs and
-// for writing defaults via --export-keypad. Returns "" for codes we don't
-// recognise (caller then falls back to live TTF rendering).
-std::string button_slug(int midp_code) {
-    switch (midp_code) {
-        case -1: return "arrow-up";
-        case -2: return "arrow-down";
-        case -3: return "arrow-left";
-        case -4: return "arrow-right";
-        case -5: return "start";      // FIRE / OK
-        case -6: return "soft-left";  // A
-        case -7: return "soft-right"; // B
-        case 42: return "asterisk";
-        case 35: return "pound";
-    }
-    if (midp_code >= '0' && midp_code <= '9') {
-        char c = (char)midp_code;
-        return std::string("num-") + c;
-    }
-    return {};
-}
-
-// Root directory that the runtime looks in for default button PNGs.
-// Searched in this order; first hit wins. On Android we prepend the
-// runtime-resolved extracted-asset path (J2ME_ASSET_DIR from the
-// bootstrap in android_platform.cpp); see kKeypadAssetRoots_storage.
-const char* const kKeypadAssetRootsStatic[] = {
-    "runtime/assets/keypad/default",     // invoked from repo root
-    "../assets/keypad/default",          // invoked from runtime/build/
-    "assets/keypad/default",             // installed layout (cwd-relative)
-    "/fonts/keypad/default",             // emscripten MEMFS (future use)
-};
 
 // Root directories the runtime scans for layout.json files. First match
 // wins; duplicate-named layouts in later dirs are silently skipped.
@@ -179,13 +167,6 @@ static std::vector<std::string> build_roots(const char* const* base,
     return out;
 }
 
-static const std::vector<std::string>& keypad_asset_roots() {
-    static const std::vector<std::string> v = build_roots(
-        kKeypadAssetRootsStatic,
-        sizeof(kKeypadAssetRootsStatic)/sizeof(kKeypadAssetRootsStatic[0]),
-        "default");
-    return v;
-}
 static const std::vector<std::string>& layout_roots() {
     static const std::vector<std::string> v = build_roots(
         kLayoutRootsStatic,
@@ -201,51 +182,6 @@ bool dir_exists(const std::string& p) {
 bool file_exists(const std::string& p) {
     struct stat st;
     return ::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
-}
-
-// Load <slug>.png. If layout_dir is non-empty it's checked first (letting
-// a layout override a shared default). Then the default asset roots are
-// searched. The loaded image is scaled to fit the (w, h) rect preserving
-// its own aspect ratio — the rest of the rect is filled with the panel
-// color so non-square buttons (e.g. Start at 60×28) don't distort the
-// artwork. nullptr = PNG not found.
-SDL_Surface* load_png_scaled(const std::string& layout_dir,
-                             const std::string& slug, int w, int h) {
-    if (slug.empty() || w <= 0 || h <= 0) return nullptr;
-    SDL_Surface* src = nullptr;
-    char path[512];
-    if (!layout_dir.empty()) {
-        std::snprintf(path, sizeof(path), "%s/%s.png",
-                      layout_dir.c_str(), slug.c_str());
-        src = IMG_Load(path);
-    }
-    if (!src) {
-        for (const std::string& root : keypad_asset_roots()) {
-            std::snprintf(path, sizeof(path), "%s/%s.png", root.c_str(), slug.c_str());
-            src = IMG_Load(path);
-            if (src) break;
-        }
-    }
-    if (!src) return nullptr;
-    SDL_Surface* dst = SDL_CreateRGBSurfaceWithFormat(
-        0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
-    if (!dst) { SDL_FreeSurface(src); return nullptr; }
-    // Fill the full rect with the panel colour first. If src aspect !=
-    // dst aspect the uniform-scaled image leaves bands around it; those
-    // need to look like the button body, not transparent.
-    fill_rgba(dst, SDL_Rect{0, 0, w, h}, kBtnBelow);
-    // Uniform-scale src into dst, centered. The scale is the smaller of
-    // the two dimensions' ratios so nothing overflows.
-    double sx = (double)w / src->w;
-    double sy = (double)h / src->h;
-    double s  = std::min(sx, sy);
-    int iw = std::max(1, (int)std::lround(src->w * s));
-    int ih = std::max(1, (int)std::lround(src->h * s));
-    SDL_Rect fit{ (w - iw) / 2, (h - ih) / 2, iw, ih };
-    SDL_SetSurfaceBlendMode(src, SDL_BLENDMODE_NONE);
-    SDL_BlitScaled(src, nullptr, dst, &fit);
-    SDL_FreeSurface(src);
-    return dst;
 }
 
 // Parse one layout.json into a LayoutDef. Returns false on malformed
@@ -290,11 +226,12 @@ bool load_layout_json(const std::string& layout_dir, LayoutDef& out) {
                 int c = b.value("code", 0);
                 if (c != 0) bd.codes.push_back(c);
             }
-            bd.image = b.value("image", std::string{});
+            bd.label = b.value("label", std::string{});
             bd.x = b.value("x", 0.0f);
             bd.y = b.value("y", 0.0f);
             bd.w = b.value("w", 0.0f);
             bd.h = b.value("h", 0.0f);
+            bd.origin = b.value("origin", std::string{"keypad"});
             out.buttons.push_back(std::move(bd));
         }
         return true;
@@ -336,6 +273,24 @@ std::vector<LayoutDef> scan_layouts() {
         LayoutDef def;
         if (load_layout_json(p, def)) out.push_back(std::move(def));
     }
+    // Cycle order: the three built-ins lead in a fixed sequence (softkeys,
+    // numpad, gamepad), and anything else the user dropped under
+    // assets/keypad/layouts/ follows alphabetically. Stable sort preserves
+    // that alphabetical order among non-built-ins from the pre-sort above.
+    auto folder_basename = [](const std::string& dir) {
+        auto pos = dir.find_last_of("/\\");
+        return pos == std::string::npos ? dir : dir.substr(pos + 1);
+    };
+    auto priority = [&](const LayoutDef& L) {
+        const std::string base = folder_basename(L.dir);
+        if (base == "default") return 0;
+        if (base == "numpad")  return 1;
+        return 2;  // user drop-ins fall here, sorted alphabetically by folder
+    };
+    std::stable_sort(out.begin(), out.end(),
+        [&](const LayoutDef& a, const LayoutDef& b) {
+            return priority(a) < priority(b);
+        });
     return out;
 }
 
@@ -344,9 +299,6 @@ std::vector<LayoutDef> scan_layouts() {
 Overlay::Overlay() = default;
 Overlay::~Overlay() {
     clear_sprites();
-    if (m_spr_toggle_hide) SDL_FreeSurface(m_spr_toggle_hide);
-    if (m_spr_toggle_show) SDL_FreeSurface(m_spr_toggle_show);
-    if (m_spr_cycle)       SDL_FreeSurface(m_spr_cycle);
 }
 
 int Overlay::visible_strip_height() const {
@@ -421,7 +373,7 @@ void Overlay::configure(int gw, int gh, OverlayPlacement p) {
         m_layout_count = (int)m_layouts.size();
         if (m_layout_index >= m_layout_count) m_layout_index = 0;
         // Apply any deferred config-file preferences now that the
-        // layout list is known. prefer_layout_by_name("minimal") set
+        // layout list is known. prefer_layout_by_name("default") set
         // from main.cpp will pick the index that matches, etc.
         if (!m_pending_layout.empty()) {
             for (size_t i = 0; i < m_layouts.size(); ++i) {
@@ -496,32 +448,19 @@ void Overlay::clear_sprites() {
     }
 }
 
-SDL_Surface* Overlay::bake_sprite(const SDL_Rect& r, int midp_code,
-                                  const char* label) const {
-    // PNG-first path: look for runtime/assets/keypad/default/<slug>.png
-    // and scale-blit it to the target rect. Source dimensions don't have
-    // to match anything — SDL stretches to fit.
-    // Fallback bake path is still used by JSON-driven layouts when the
-    // layout-local and default-root PNGs are both missing. In that case
-    // the JSON's `image` slug is passed as the label so a sensible ASCII
-    // string is rendered. The slug-from-code path stays as a last-resort
-    // for any legacy caller that doesn't pass an image slug.
-    if (SDL_Surface* png = load_png_scaled(/*layout_dir*/ {},
-                                           button_slug(midp_code), r.w, r.h))
-        return png;
-
-    // Fallback: render the glyph live via TTF into a fresh ARGB surface.
-    // This is what shipped before the PNG loader; kept so builds without
-    // assets still render something sensible, and so the export path can
-    // seed the PNGs.
+SDL_Surface* Overlay::bake_sprite(const SDL_Rect& r, const char* label) const {
+    // Single rendering path for every keypad button — coloured rect with
+    // a stroke + a UTF-8 label centred. No PNG assets, no slug-to-icon
+    // mapping; the layout JSON supplies whatever string should appear
+    // (Unicode arrows, digits, "OK", etc.). Mirrors j2me-loader's
+    // procedural keypad rendering.
+    if (r.w <= 0 || r.h <= 0) return nullptr;
     SDL_Surface* s = SDL_CreateRGBSurfaceWithFormat(
         0, r.w, r.h, 32, SDL_PIXELFORMAT_ARGB8888);
     if (!s) return nullptr;
-
     bool below = (m_placement == OverlayPlacement::Below);
     SDL_Color fill   = below ? kBtnBelow     : kBtnOver;
     SDL_Color stroke = below ? kBtnBelowEdge : kBtnOverEdge;
-
     SDL_Rect full{0, 0, r.w, r.h};
     fill_rgba(s, full, fill);
     stroke_rect(s, full, stroke);
@@ -600,20 +539,20 @@ void Overlay::rebuild() {
 
     for (const auto& def : L.buttons) {
         if (def.codes.empty()) continue;
+        // Pick the y-origin: "strip" anchors at the top of the visible
+        // overlay strip (origin_y), so buttons can sit above keypad_top in
+        // the corners next to the centred toggle/cycle controls. Default
+        // ("keypad") anchors below the top control row, which is what most
+        // layouts want.
+        int y_origin = (def.origin == "strip") ? origin_y : keypad_top;
         SDL_Rect rect{
             (int)(def.x * sx),
-            keypad_top + (int)(def.y * sy),
+            y_origin + (int)(def.y * sy),
             (int)(def.w * sx),
             (int)(def.h * sy),
         };
         if (rect.w <= 0 || rect.h <= 0) continue;
-        // Try the layout folder first, then the default asset root; if
-        // nothing matches, bake_sprite falls back to a live TTF render
-        // using the image slug as the visible label. The primary code
-        // (def.codes[0]) seeds the slug fallback inside bake_sprite.
-        SDL_Surface* spr = load_png_scaled(L.dir, def.image, rect.w, rect.h);
-        if (!spr) spr = bake_sprite(rect, def.codes.front(),
-                                    def.image.c_str());
+        SDL_Surface* spr = bake_sprite(rect, def.label.c_str());
         m_buttons.push_back(Button{ rect, /*label*/ nullptr,
                                     def.codes, spr });
     }
@@ -685,38 +624,13 @@ void Overlay::render(SDL_Surface* surface) const {
             SDL_BlitSurface(b.sprite, nullptr, surface, &dst);
         }
     }
-    // Top-of-strip controls: prefer PNG sprites (cached until the control
-    // rect changes), fall back to live TTF rendering if the PNG assets
-    // aren't present. Sprite size is keyed to m_toggle_rect — same size
-    // is used for the layout-cycle (they're square siblings).
-    auto ensure = [&](SDL_Surface*& slot, const char* slug) {
-        if (!slot) slot = load_png_scaled(
-            /*layout_dir*/ {}, slug, m_toggle_rect.w, m_toggle_rect.h);
-    };
-    // Reload sprites if the control rect changed (resize / layout swap).
-    if (m_spr_ctrl_size.w != m_toggle_rect.w || m_spr_ctrl_size.h != m_toggle_rect.h) {
-        if (m_spr_toggle_hide) { SDL_FreeSurface(m_spr_toggle_hide); m_spr_toggle_hide = nullptr; }
-        if (m_spr_toggle_show) { SDL_FreeSurface(m_spr_toggle_show); m_spr_toggle_show = nullptr; }
-        if (m_spr_cycle)       { SDL_FreeSurface(m_spr_cycle);       m_spr_cycle       = nullptr; }
-        m_spr_ctrl_size = m_toggle_rect;
-    }
-    ensure(m_spr_toggle_hide, "toggle-hide");
-    ensure(m_spr_toggle_show, "toggle-show");
-    ensure(m_spr_cycle,       "cycle");
-
-    auto blit_or_live = [&](SDL_Surface* sprite, const SDL_Rect& dst,
-                            const char* fallback_label) {
-        if (sprite) {
-            SDL_Rect d = dst;
-            SDL_BlitSurface(sprite, nullptr, surface, &d);
-        } else {
-            render_button(surface, dst, fallback_label);
-        }
-    };
-    blit_or_live(m_visible ? m_spr_toggle_hide : m_spr_toggle_show,
-                 m_toggle_rect,
-                 m_visible ? fa::kChevronUp : fa::kChevronDown);
+    // Top-of-strip controls: rendered live every frame via the same
+    // procedural path the keypad buttons use. Cheap (small rects, font
+    // is cached by SDL_ttf), and removes the cache-invalidation churn
+    // the old PNG-sprite path needed.
+    render_button(surface, m_toggle_rect,
+                  m_visible ? fa::kChevronUp : fa::kChevronDown);
     if (m_visible && m_layout_count > 1) {
-        blit_or_live(m_spr_cycle, m_layout_rect, next_layout_label());
+        render_button(surface, m_layout_rect, next_layout_label());
     }
 }

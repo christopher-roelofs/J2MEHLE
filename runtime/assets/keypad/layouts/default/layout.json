@@ -1,0 +1,21 @@
+{
+  "name": "Default",
+  "description": "8-way d-pad on the left, LEFT/RIGHT softkey labels in the top control row corners, square OK button on the right. The everything-included layout most games want.",
+  "strip_width": 176,
+  "strip_height": 89,
+  "buttons": [
+    { "code":  -6, "origin": "strip", "label": "LEFT",  "x":   4, "y":   2, "w": 44, "h": 22 },
+    { "code":  -7, "origin": "strip", "label": "RIGHT", "x": 128, "y":   2, "w": 44, "h": 22 },
+
+    { "codes": [-1],     "label": "↑", "x":  44, "y":   2, "w": 28, "h": 28 },
+    { "codes": [-3],     "label": "←", "x":  16, "y":  30, "w": 28, "h": 28 },
+    { "codes": [-4],     "label": "→", "x":  72, "y":  30, "w": 28, "h": 28 },
+    { "codes": [-2],     "label": "↓", "x":  44, "y":  58, "w": 28, "h": 28 },
+    { "codes": [-1, -3], "label": "↖", "x":  16, "y":   2, "w": 28, "h": 28 },
+    { "codes": [-1, -4], "label": "↗", "x":  72, "y":   2, "w": 28, "h": 28 },
+    { "codes": [-2, -3], "label": "↙", "x":  16, "y":  58, "w": 28, "h": 28 },
+    { "codes": [-2, -4], "label": "↘", "x":  72, "y":  58, "w": 28, "h": 28 },
+
+    { "code":  -5, "label": "OK", "x": 116, "y":  20, "w": 44, "h": 44 }
+  ]
+}
