@@ -140,9 +140,14 @@ void create_into(ObjRef self, Factory factory) {
 
 } // namespace
 
+// Last-traced M3G call name. Read by the engine's error handler in
+// m3g_backend.cpp so an "[m3g] error 0x3" line carries the call site.
+extern const char* g_m3g_last_call;
+
 // Set J2ME_TRACE_M3G=1 to log every M3G native call — used when diagnosing
 // what a 3D game is (or isn't) actually asking for at its render path.
 #define M3G_TRACE(what) do { \
+    g_m3g_last_call = what; \
     static bool s_enabled_##__LINE__ = (std::getenv("J2ME_TRACE_M3G") != nullptr); \
     if (s_enabled_##__LINE__) std::fprintf(stderr, "[m3g] " what "\n"); \
 } while(0)
@@ -261,6 +266,7 @@ void register_m3g_natives(VM& vm, const JarFile& jar) {
     vm.register_native("javax/microedition/m3g/Graphics3D",
         "releaseTarget", "()V",
         [](VM&, Frame&, std::span<Slot>) {
+            M3G_TRACE("Graphics3D.releaseTarget");
             // m3gReleaseTarget commits the GL output back to the bound memory
             // target (our screen surface), then unbinds.
             if (g_render_context) m3gReleaseTarget(g_render_context);
@@ -834,6 +840,22 @@ void register_m3g_natives(VM& vm, const JarFile& jar) {
             auto it = g_transforms.find(args[1].as_ref());
             if (it != g_transforms.end()) m3gSetTransform(t, &it->second);
         });
+    // Bejeweled Twist's loading-screen 3D animation: every frame it does
+    //   camera.getTransform(t); t.postRotate(...); camera.setTransform(t);
+    // so a stub getTransform leaves t at identity, the rotation never
+    // accumulates, and the loading sequence never advances. Fill the
+    // backing M3GMatrix from the engine's stored transform so the round-
+    // trip preserves the camera's actual state.
+    vm.register_native("javax/microedition/m3g/Transformable",
+        "getTransform", "(Ljavax/microedition/m3g/Transform;)V",
+        [](VM&, Frame&, std::span<Slot> args) {
+            M3GTransformable t = handle_for<M3GTransformable>(args[0].as_ref());
+            if (!t) return;
+            ObjRef tx_ref = args[1].as_ref();
+            if (tx_ref == NULL_REF) return;
+            M3GMatrix& m = g_transforms[tx_ref];
+            m3gGetTransform(t, &m);
+        });
 
     // ── Node.setRenderingEnable ─────────────────────────────────────────────
     // No direct M3G API — game's call is just a hint we accept and discard.
@@ -857,10 +879,27 @@ void register_m3g_natives(VM& vm, const JarFile& jar) {
         "setCamera",
         "(Ljavax/microedition/m3g/Camera;Ljavax/microedition/m3g/Transform;)V",
         [](VM&, Frame&, std::span<Slot> args) {
-            // Camera is set via World normally; for direct render mode the
-            // m3g core stores it on the context. No direct API — call m3gSetCamera
-            // if available, else no-op.
-            (void)args;
+            // World-rooted rendering pulls the camera from the World, but
+            // direct-mode rendering (Graphics3D.render(Node, Transform)) needs
+            // the camera installed on the render context explicitly. Without
+            // this, m3gRenderNode trips INVALID_OPERATION because ctx->camera
+            // is NULL. Bejeweled Twist hits exactly that path during its
+            // loading-screen 3D board setup.
+            M3G_TRACE("Graphics3D.setCamera");
+            // Games typically call setCamera once at boot before the first
+            // bindTarget, so we have to materialise the render context here
+            // — we can't piggy-back on bind_screen_target's lazy create.
+            if (!g_render_context) ensure_render_context();
+            if (!g_render_context) return;
+            M3GCamera cam = handle_for<M3GCamera>(args[1].as_ref());
+            auto t_it = g_transforms.find(args[2].as_ref());
+            M3GMatrix tx;
+            M3GMatrix* tx_ptr = nullptr;
+            if (t_it != g_transforms.end()) {
+                tx = t_it->second;
+                tx_ptr = &tx;
+            }
+            m3gSetCamera(g_render_context, cam, tx_ptr);
         });
     vm.register_native("javax/microedition/m3g/Graphics3D",
         "render",

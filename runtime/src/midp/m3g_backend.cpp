@@ -122,8 +122,17 @@ M3GMemObject m3g_obj_alloc(M3Gpointer bytes) {
 void* m3g_obj_resolve(M3GMemObject h) { return (void*)(uintptr_t)h; }
 void  m3g_obj_free(M3GMemObject h)    { std::free((void*)(uintptr_t)h); }
 
+} // namespace
+
+// Set by M3G_TRACE in m3g_natives.cpp before each M3G API call. Persists
+// past the call site so the error handler can name the offending native.
+const char* g_m3g_last_call = "(none)";
+
+namespace {
+
 void m3g_error_handler(M3Genum errorCode, M3GInterface) {
-    std::fprintf(stderr, "[m3g] error 0x%x\n", (unsigned)errorCode);
+    std::fprintf(stderr, "[m3g] error 0x%x in %s\n",
+                 (unsigned)errorCode, g_m3g_last_call);
 }
 
 void* m3g_begin_render(M3Guint /*userTarget*/) {

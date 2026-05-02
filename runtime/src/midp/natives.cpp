@@ -159,7 +159,37 @@ bool eas_music_start(const std::vector<uint8_t>& bytes, int loops) {
     return true;
 }
 
+// Display.callSerially queue. Drained once per bootstrap event-pump tick
+// from drain_callserially_queue (called by VM::run). Runnables enqueued
+// while a batch is draining run on the next tick — that gives the natural
+// "one frame per callSerially" cadence MIDP games expect.
+std::vector<ObjRef> g_callserially_queue;
+
 }  // namespace
+
+// Drain the Display.callSerially queue. Each Runnable's run() is invoked
+// synchronously; runnables enqueued during the drain are deferred to the
+// next call. Bejeweled Twist's main game loop is structured as
+//   run() { tick(); repaint(); display.callSerially(this); }
+// so this is the heartbeat that keeps the game advancing.
+void drain_callserially_queue(VM& v) {
+    if (g_callserially_queue.empty()) return;
+    std::vector<ObjRef> batch;
+    batch.swap(g_callserially_queue);
+    for (ObjRef r : batch) {
+        HeapObject* obj = v.heap().deref(r);
+        if (!obj || !obj->klass) continue;
+        MethodDef* run = obj->klass->resolve_virtual("run", "()V");
+        if (!run) continue;
+        try {
+            v.invoke(run, obj->klass, std::vector<Slot>{Slot::from_ref(r)});
+        } catch (const JvmException&) {
+            // Runnable threw: swallow so a misbehaving listener doesn't
+            // kill the rest of the queue. Real MIDP would propagate to the
+            // event thread's uncaught handler; we don't have one.
+        }
+    }
+}
 
 // Drain a pending EAS end-of-media notification and dispatch:
 //   - PlayerListener.playerUpdate(player, "endOfMedia", null) for MMAPI Player
@@ -2541,6 +2571,12 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
             // here on the Java-thread side. Cheap when the queue is empty.
             extern void drain_pending_player_events(VM& v);
             drain_pending_player_events(v);
+            // Display.callSerially queue: games (Bejeweled Twist) drive
+            // their entire frame loop through callSerially, so the queue
+            // must drain at game frame rate, not just at the 10 Hz event
+            // pump cadence. Cheap when empty.
+            extern void drain_callserially_queue(VM& v);
+            drain_callserially_queue(v);
             extern ObjRef g_current_displayable;
             Display& d = Display::instance();
             if (!d.is_open()) return;
@@ -3793,16 +3829,17 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
 
     vm.register_native("javax/microedition/lcdui/Display",
         "callSerially", "(Ljava/lang/Runnable;)V",
-        [](VM& v, Frame&, std::span<Slot> args) {
-            ObjRef runnable_ref = args[1].as_ref();
-            if (runnable_ref == NULL_REF) return;
-            HeapObject* obj = v.heap().deref(runnable_ref);
-            if (!obj || !obj->klass) return;
-            MethodDef* run = obj->klass->resolve_virtual("run", "()V");
-            if (run) {
-                // Defer like Thread.start() — run after current call chain completes
-                v.start_thread(runnable_ref, runnable_ref, run, obj->klass);
-            }
+        [](VM&, Frame&, std::span<Slot> args) {
+            // MIDP semantics: queue the Runnable to run on the event thread
+            // *after* the current repaint cycle. Bejeweled Twist drives its
+            // entire frame loop through callSerially (Game.run() reschedules
+            // itself), so spawning a new green thread per call (the previous
+            // implementation) produced unbounded thread growth and the game
+            // never visibly progressed past its loading screen. Drain the
+            // queue from the bootstrap event-pump so each batch runs once
+            // per pump tick.
+            ObjRef r = args[1].as_ref();
+            if (r != NULL_REF) g_callserially_queue.push_back(r);
         });
 
     // ── GameCanvas ────────────────────────────────────────────────────────────
