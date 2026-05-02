@@ -18,6 +18,20 @@
 #ifdef __ANDROID__
 #include <pthread.h>
 #include <semaphore.h>
+#include <EGL/egl.h>
+// SDL on Android binds the GL context to one pthread at a time. Our
+// cooperative scheduler uses a pthread per JavaThread, so when render-side
+// calls land on a different pthread than the one currently holding the
+// context, eglMakeCurrent fails BAD_ACCESS. Release the context on the way
+// out only if THIS pthread actually holds it — yielding unconditionally
+// caused thousands of redundant eglMakeCurrent calls and froze gameplay
+// under audio-heavy load (Spore collision).
+static inline void egl_yield_context() {
+    if (eglGetCurrentContext() == EGL_NO_CONTEXT) return;
+    EGLDisplay disp = eglGetCurrentDisplay();
+    if (disp != EGL_NO_DISPLAY)
+        eglMakeCurrent(disp, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+}
 #endif
 
 extern volatile std::sig_atomic_t g_quit_requested;
@@ -59,6 +73,10 @@ void ctx_swap_to(emscripten_fiber_t& from, emscripten_fiber_t& to) {
 // own until someone posts us. Pairs of threads are always sym­metric:
 // exactly one runs at a time.
 void ctx_swap_to(sem_t& from, sem_t& to) {
+    // Release any GL context this thread holds so the destination pthread
+    // can take it for its own render calls (SDL on Android binds the
+    // context to one pthread at a time and refuses cross-thread access).
+    egl_yield_context();
     sem_post(&to);
     while (sem_wait(&from) == -1 && errno == EINTR) {}
 }

@@ -142,6 +142,7 @@ target_link_libraries(main PRIVATE
     z
     android
     log
+    EGL
     GLESv2)
 
 # SDLActivity expects SDL2 as a normal shared lib alongside libmain.so —

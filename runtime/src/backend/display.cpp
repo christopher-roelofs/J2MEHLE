@@ -382,6 +382,25 @@ bool Display::flush() {
         if (std::getenv("J2ME_TRACE_KEYS"))
             fprintf(stderr, "[sdl] event type=0x%x\n", ev.type);
         if (ev.type == SDL_QUIT) { fprintf(stderr, "[display] SDL_QUIT received\n"); return false; }
+        // Android: backgrounding the activity / orientation change destroys
+        // the GL surface; SDL recreates the renderer on resume but our
+        // textures are GL-backed and don't survive. SDL fires
+        // SDL_RENDER_TARGETS_RESET / SDL_RENDER_DEVICE_RESET when this
+        // happens. Recreate the textures inline so the next flush draws
+        // into fresh ones instead of swapping to a dead handle forever.
+        if (ev.type == SDL_RENDER_TARGETS_RESET ||
+            ev.type == SDL_RENDER_DEVICE_RESET) {
+            std::fprintf(stderr, "[display] %s — recreating textures\n",
+                ev.type == SDL_RENDER_DEVICE_RESET ? "device reset" : "targets reset");
+            if (m_texture) { SDL_DestroyTexture(m_texture); m_texture = nullptr; }
+            if (m_overlay_texture) { SDL_DestroyTexture(m_overlay_texture); m_overlay_texture = nullptr; }
+            m_texture = SDL_CreateTexture(m_renderer,
+                SDL_PIXELFORMAT_ARGB8888,
+                SDL_TEXTUREACCESS_STREAMING,
+                m_logical_w, m_logical_h);
+            if (m_texture) SDL_SetTextureBlendMode(m_texture, SDL_BLENDMODE_NONE);
+            continue;
+        }
         if (ev.type == SDL_KEYDOWN) {
             if (ev.key.keysym.sym == SDLK_ESCAPE) { fprintf(stderr, "[display] ESCAPE pressed\n"); return false; }
             // Tab toggles the on-screen keypad. Swallowed — Tab is rarely
@@ -591,6 +610,54 @@ bool Display::flush() {
     }
 
     SDL_RenderPresent(m_renderer);
+
+#ifdef __ANDROID__
+    // Spore freeze workaround: on Android Pixel 7 / Mali, eglSwapBuffers can
+    // start returning EGL_BAD_SURFACE mid-game without SDL ever firing a
+    // RENDER_TARGETS_RESET event — the surface stays nominally alive but
+    // every present fails, leaving the last frame frozen on screen. Detect
+    // via SDL_GetError, count consecutive failures, and force a renderer
+    // recreate to re-acquire EGL state. Most failures recover after one
+    // recreate; if the underlying ANativeWindow is still bad we keep
+    // retrying every 30 frames so the user isn't stuck.
+    {
+        const char* err = SDL_GetError();
+        static int s_bad_run = 0;
+        static bool s_logged = false;
+        if (err && std::strstr(err, "EGL_BAD_SURFACE")) {
+            ++s_bad_run;
+            // Recreate eagerly on every consecutive failure for the first 6
+            // frames (most surfaces recover in 1–2 recreates → ~30 ms gap),
+            // then back off to once a second so a persistently bad surface
+            // doesn't peg the GPU.
+            if (s_bad_run <= 6 || s_bad_run % 30 == 0) {
+                if (!s_logged) {
+                    std::fprintf(stderr, "[display] EGL_BAD_SURFACE — recreating renderer\n");
+                    s_logged = true;
+                }
+                if (m_texture)         { SDL_DestroyTexture(m_texture);         m_texture = nullptr; }
+                if (m_overlay_texture) { SDL_DestroyTexture(m_overlay_texture); m_overlay_texture = nullptr; }
+                if (m_renderer)        { SDL_DestroyRenderer(m_renderer);       m_renderer = nullptr; }
+                m_renderer = SDL_CreateRenderer(m_window, -1,
+                    SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+                if (!m_renderer)
+                    m_renderer = SDL_CreateRenderer(m_window, -1, 0);
+                if (m_renderer) {
+                    m_texture = SDL_CreateTexture(m_renderer,
+                        SDL_PIXELFORMAT_ARGB8888,
+                        SDL_TEXTUREACCESS_STREAMING,
+                        m_logical_w, m_logical_h);
+                    if (m_texture) SDL_SetTextureBlendMode(m_texture, SDL_BLENDMODE_NONE);
+                }
+            }
+        } else {
+            if (s_logged && s_bad_run > 0)
+                std::fprintf(stderr, "[display] EGL surface recovered after %d frames\n", s_bad_run);
+            s_bad_run = 0;
+            s_logged = false;
+        }
+    }
+#endif
 
     return true;
 }
