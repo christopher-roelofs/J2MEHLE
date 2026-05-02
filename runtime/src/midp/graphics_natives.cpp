@@ -1428,7 +1428,13 @@ void register_graphics_natives(VM& vm, const JarFile& jar) {
             int x = args[2].as_int(), y = args[3].as_int();
             int anchor = args[4].as_int();
             auto it = g_images.find(img);
-            if (it == g_images.end()) return;
+            if (it == g_images.end()) {
+                static int s_miss = 0;
+                if (++s_miss <= 5)
+                    std::fprintf(stderr, "[trace] drawImage img=%u MISSING\n",
+                                 (unsigned)img);
+                return;
+            }
             SDL_Surface* src = it->second;
             SDL_Surface* dst = gfx_surface(gfx);
             auto t = gfx_tx(gfx);
@@ -1851,9 +1857,7 @@ void register_graphics_natives(VM& vm, const JarFile& jar) {
         [](VM& v, Frame& f, std::span<Slot> args) {
             ObjRef img_ref = args[0].as_ref();
             auto it = g_images.find(img_ref);
-            if (it == g_images.end()) {
-                f.push_ref(NULL_REF); return;
-            }
+            if (it == g_images.end()) { f.push_ref(NULL_REF); return; }
             ClassDef* gfxKlass = v.loader().find_or_stub("javax/microedition/lcdui/Graphics");
             ObjRef gfxRef = v.heap().alloc_object(gfxKlass, 0);
             g_gfx_surf[gfxRef] = it->second;
