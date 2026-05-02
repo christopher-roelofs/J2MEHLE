@@ -114,8 +114,29 @@ static std::vector<CpEntry> parse_constant_pool(ClassReader& r, uint16_t count) 
             case CpTag::Utf8: {
                 uint16_t len = r.u2();
                 auto raw = r.bytes(len);
-                // MUTF-8: for CLDC games this is effectively ASCII/Latin-1
-                pool[i] = CpUtf8{std::string(raw.begin(), raw.end())};
+                // Java Modified UTF-8 encodes the null code point as the
+                // 2-byte sequence 0xC0 0x80 (RFC 3629 forbids overlong forms,
+                // but JVM uses this so embedded NULs survive a length-counted
+                // byte stream). Convert to standard UTF-8 (single 0x00 byte)
+                // here so our UTF-8 decoder, which treats 0xC0 as an invalid
+                // start byte, doesn't split each U+0000 into two Latin-1
+                // chars (0xC0 then 0x80). Bejeweled Twist's screen-state
+                // lookup tables start with U+0000 entries — without this the
+                // first charAt returned 128 (0x80) instead of 0, breaking
+                // the menu's V-dispatch entirely.
+                std::string s;
+                s.reserve(raw.size());
+                for (size_t j = 0; j < raw.size(); ++j) {
+                    uint8_t b = (uint8_t)raw[j];
+                    if (b == 0xC0 && j + 1 < raw.size() &&
+                        (uint8_t)raw[j+1] == 0x80) {
+                        s.push_back('\0');
+                        ++j;  // skip 0x80
+                    } else {
+                        s.push_back((char)b);
+                    }
+                }
+                pool[i] = CpUtf8{std::move(s)};
                 break;
             }
             case CpTag::Integer:
