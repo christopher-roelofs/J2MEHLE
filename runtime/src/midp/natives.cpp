@@ -47,6 +47,22 @@ std::unique_ptr<EasMusicState> g_eas_music;
 int g_eas_mixer_rate = 48000;
 int g_eas_mixer_channels = 2;
 
+// Set by Player.start() when an EAS-backed (MIDI) clip starts; the audio
+// thread stores it back into g_eas_eom_pending the moment playback finishes
+// naturally (loops_remaining hits 0 and render returns 0). The main thread
+// drains the pending ref via drain_pending_player_events() and invokes
+// PlayerListener.playerUpdate(player, "endOfMedia", null). Without this,
+// games that chain music on the END_OF_MEDIA callback (Harry Potter 3
+// per J2ME-Loader commit 12a05b7) hang after the first track.
+ObjRef                 g_eas_active_player = NULL_REF;
+std::atomic<ObjRef>    g_eas_eom_pending{NULL_REF};
+
+// File-scope so the audio-EOM drain helper outside register_natives can read
+// it. addPlayerListener / removePlayerListener mutate this from Java threads;
+// drain_pending_player_events reads it from a Java thread too. The audio
+// thread never touches the listener map — it only flips g_eas_eom_pending.
+std::unordered_map<ObjRef, ObjRef> g_player_listeners;
+
 void eas_music_hook(void* /*udata*/, Uint8* out, int out_len) {
     std::memset(out, 0, out_len);
     EasMusicState* st = g_eas_music.get();
@@ -77,6 +93,13 @@ void eas_music_hook(void* /*udata*/, Uint8* out, int out_len) {
                 continue;
             }
             st->eos = true;
+            // Notify the main thread to dispatch
+            // PlayerListener.playerUpdate(p, "endOfMedia", null). Audio
+            // thread can't call into the interpreter directly; the main
+            // thread drains this flag from Thread.yield()'s native.
+            if (g_eas_active_player != NULL_REF)
+                g_eas_eom_pending.store(g_eas_active_player,
+                                        std::memory_order_release);
             SDL_AudioStreamFlush(st->resampler);
             if (SDL_AudioStreamAvailable(st->resampler) > 0) continue;
             return;
@@ -100,6 +123,10 @@ void eas_music_stop() {
     Mix_HookMusic(nullptr, nullptr);
     if (g_eas_music->resampler) SDL_FreeAudioStream(g_eas_music->resampler);
     g_eas_music.reset();
+    // Stop is an explicit close — the listener should NOT see endOfMedia.
+    // Clear both the active player and any racing pending notification.
+    g_eas_active_player = NULL_REF;
+    g_eas_eom_pending.store(NULL_REF, std::memory_order_release);
 }
 
 bool eas_music_start(const std::vector<uint8_t>& bytes, int loops) {
@@ -127,6 +154,35 @@ bool eas_music_start(const std::vector<uint8_t>& bytes, int loops) {
 }
 
 }  // namespace
+
+// Drain a pending EAS end-of-media notification and dispatch
+// PlayerListener.playerUpdate(player, "endOfMedia", null). Call from Java-
+// thread context (e.g. Thread.yield's native, the bootstrap event-pump).
+// Cheap on the no-event path (one atomic load).
+void drain_pending_player_events(VM& v) {
+    ObjRef p = g_eas_eom_pending.exchange(NULL_REF, std::memory_order_acq_rel);
+    if (p == NULL_REF) return;
+    auto it = g_player_listeners.find(p);
+    if (it == g_player_listeners.end()) return;
+    ObjRef listener = it->second;
+    if (listener == NULL_REF) return;
+    HeapObject* lobj = v.heap().deref(listener);
+    if (!lobj || !lobj->klass) return;
+    MethodDef* update = lobj->klass->resolve_virtual(
+        "playerUpdate",
+        "(Ljavax/microedition/media/Player;Ljava/lang/String;Ljava/lang/Object;)V");
+    if (!update) return;
+    ObjRef event = v.new_string("endOfMedia");
+    try {
+        v.invoke(update, lobj->klass, std::vector<Slot>{
+            Slot::from_ref(listener),
+            Slot::from_ref(p),
+            Slot::from_ref(event),
+            Slot::from_ref(NULL_REF),
+        });
+    } catch (const QuitRequest&) { throw; }
+    catch (...) {}
+}
 
 // ─── UTF-8 ↔ character-index helpers ─────────────────────────────────────────
 // Java strings are UTF-16 character-indexed.  We store UTF-8 internally, so we
@@ -2434,6 +2490,11 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
             // the swap on display.is_open() meant the worker never ran and
             // startup deadlocked.
             v.scheduler.yield();
+            // Audio thread can't call into the interpreter directly; flush
+            // any pending PlayerListener events (END_OF_MEDIA from EAS)
+            // here on the Java-thread side. Cheap when the queue is empty.
+            extern void drain_pending_player_events(VM& v);
+            drain_pending_player_events(v);
             extern ObjRef g_current_displayable;
             Display& d = Display::instance();
             if (!d.is_open()) return;
@@ -4691,8 +4752,6 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
             f.push_ref(arr);
         });
 
-    static std::unordered_map<ObjRef, ObjRef> g_player_listeners;
-
     vm.register_native("javax/microedition/media/Player",
         "addPlayerListener",
         "(Ljavax/microedition/media/PlayerListener;)V",
@@ -4738,6 +4797,11 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
                 if (ok) {
                     pd.start_us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::steady_clock::now().time_since_epoch()).count();
+                    // Track which Player owns the EAS hook so the audio
+                    // thread can flag END_OF_MEDIA back to the right
+                    // PlayerListener when the clip finishes.
+                    g_eas_active_player = args[0].as_ref();
+                    g_eas_eom_pending.store(NULL_REF, std::memory_order_release);
                 }
                 fprintf(stderr, "[audio] EAS play %s vol=%d\n",
                         ok ? "ok" : "failed", Mix_VolumeMusic(-1));
