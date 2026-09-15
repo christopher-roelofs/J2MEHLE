@@ -4514,7 +4514,10 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
                 }
             }
             if (names.empty()) { f.push_ref(NULL_REF); return; }
-            ObjRef arr = v.heap().alloc_prim_array(ArrayType::Ref,
+            // alloc_ref_array, not alloc_prim_array: the slots below hold
+            // real handles, and the collector skips the payload of anything
+            // allocated through the primitive path.
+            ObjRef arr = v.heap().alloc_ref_array(
                 (int32_t)names.size(),
                 v.loader().find_or_stub("[Ljava/lang/String;"));
             HeapObject* arrObj = v.heap().deref(arr);
