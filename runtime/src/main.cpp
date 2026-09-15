@@ -211,7 +211,9 @@ std::vector<ScriptedKey> build_key_script(const std::string& list) {
 } // namespace
 
 int main(int argc, char* argv[]) {
+    extern void j2me_set_instrumentation();
     g_trace = (std::getenv("J2ME_TRACE") != nullptr);
+    j2me_set_instrumentation();
     if (const char* vc = std::getenv("J2ME_VCLOCK"); vc && *vc == '1') {
         vclock::enabled = true;
         std::cerr << "[vclock] deterministic virtual clock enabled\n";
@@ -219,6 +221,7 @@ int main(int argc, char* argv[]) {
     extern uint64_t g_heartbeat_insns;
     if (const char* e = std::getenv("J2ME_HEARTBEAT")) {
         g_heartbeat_insns = (uint64_t)std::strtoull(e, nullptr, 10);
+        j2me_set_instrumentation();
     }
     install_signal_handlers();
 

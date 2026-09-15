@@ -483,6 +483,13 @@ bool g_trace = false;
 uint64_t g_heartbeat_insns   = 0;
 uint64_t g_heartbeat_counter = 0;
 
+// OR of "tracing on" and "heartbeat on" — the single flag the dispatch loop
+// tests. Call this after changing either knob.
+bool g_instrumented = false;
+void j2me_set_instrumentation() {
+    g_instrumented = g_trace || g_heartbeat_insns > 0;
+}
+
 void VM::exec_frame(Frame& f) {
     // Use the method's OWNING class for constant pool resolution — the bytecode
     // was compiled against that class's cp, not the runtime type's.
@@ -723,7 +730,14 @@ void VM::exec_frame(Frame& f) {
 
     uint8_t op = 0;
 
+// One predicate guards the whole thing. Both globals used to be loaded and
+// tested on every single dispatch — two loads and two branches per bytecode,
+// which the compiler cannot hoist because the interpreter calls out to code
+// that could in principle change them. g_instrumented is the OR of the two,
+// set by j2me_set_instrumentation() when either knob is configured, so the
+// common (untraced) case is one load and one not-taken branch.
 #define TRACE_OP() do { \
+  if (__builtin_expect(g_instrumented, 0)) { \
     if (__builtin_expect(g_trace, 0)) { \
         fprintf(stderr, "  [%-30s %-20s] pc=%4u sp=%2u op=0x%02x\n", \
             f.klass  ? f.klass->name.c_str()  : "?", \
@@ -740,6 +754,7 @@ void VM::exec_frame(Frame& f) {
                 f.pc); \
         } \
     } \
+  } \
 } while (0)
 #define DISPATCH() do { TRACE_OP(); op = code[f.pc++]; goto *dispatch_table[op]; } while (0)
 

@@ -56,6 +56,34 @@ Spore Origins: no measurable change. That gap between 4.8x here and ~1.3x
 there is the frame-rate limiting, not a measurement error — the win shows up
 as headroom, which matters most on the slow targets (Android, wasm).
 
+Second round — GC marking, static-field quickening, per-site inline cache,
+constant-pool caches, single dispatch-loop instrumentation flag — 5
+interleaved rounds against the build before them:
+
+| | before | after | |
+|---|---|---|---|
+| AllocBench | 0.33 | 0.08 | 4.12x |
+| ArrayBench | 0.44 | 0.34 | 1.29x |
+| VirtBench  | 0.81 | 0.71 | 1.14x |
+| FieldBench | 0.46 | 0.41 | 1.12x |
+| CallBench  | 1.30 | 1.20 | 1.08x |
+| LoopBench  | 0.32 | 0.30 | 1.07x |
+
+### Things that did not work
+
+**LTO.** `CMAKE_INTERPROCEDURAL_OPTIMIZATION` looked promising on paper — the
+interpreter calls across translation units on its hottest paths. Measured
+against the same build without it: LoopBench 0.97x, CallBench 1.01x,
+VirtBench 1.03x, all inside the noise, for roughly double the build time.
+Reverted. Worth re-measuring only if the hot paths move.
+
+**A CP-indexed inline cache.** Indexing the virtual-dispatch cache by constant
+pool entry instead of by call site is one array lookup and looks strictly
+better than the per-site hash map it replaced. It made VirtBench 10% *slower*:
+two call sites invoking the same interface method share a CP entry, so
+alternating receivers miss every time where per-site lines hit every time.
+`CodeAttribute::vcache` is keyed per site for this reason.
+
 ## Adding a benchmark
 
 Drop a `.java` in `src/` with a no-arg constructor and a `startApp()` — these
