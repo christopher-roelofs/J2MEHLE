@@ -1,5 +1,6 @@
 #include "vm.hpp"
 #include "frame.hpp"
+#include "util/env.hpp"
 #include "util/vclock.hpp"
 #include <cmath>
 #include <cstdlib>
@@ -1145,7 +1146,7 @@ void VM::exec_frame(Frame& f) {
             // Same J2ME_TRACE_FIELD env as PUTFIELD: reuses klass.field
             // matching so callers can watch static fields too (Farm Tycoon's
             // d.o, d.p, etc. are all statics on a "constants" class).
-            if (const char* watch = std::getenv("J2ME_TRACE_FIELD")) {
+            if (const char* watch = J2ME_ENV("J2ME_TRACE_FIELD")) {
                 std::string full = klass->name + "." + fd->name;
                 std::string list = watch;
                 size_t s = 0;
@@ -1226,7 +1227,7 @@ void VM::exec_frame(Frame& f) {
                 logged_val = val.as_int(); logged_ref = ref;
             }
             bool trace_field = false;
-            if (const char* watch = std::getenv("J2ME_TRACE_FIELD")) {
+            if (const char* watch = J2ME_ENV("J2ME_TRACE_FIELD")) {
                 std::string full = klass->name + "." + fd->name;
                 std::string list = watch;
                 size_t s = 0;
@@ -1557,7 +1558,7 @@ void VM::exec_frame(Frame& f) {
         if (e.location.empty() && cf_ptr)
             e.location = cf_ptr->this_class + "." +
                          (f.method ? f.method->name : "?") + "@" + std::to_string(throw_pc);
-        if (getenv("J2ME_TRACE_EXC")) {
+        if (J2ME_ENV("J2ME_TRACE_EXC")) {
             fprintf(stderr, "[exc] %s at %s (pc=%u, frame %s.%s)\n",
                     e.message.c_str(), e.location.c_str(), f.pc,
                     cf_ptr ? cf_ptr->this_class.c_str() : "?",

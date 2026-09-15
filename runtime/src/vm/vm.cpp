@@ -1,4 +1,5 @@
 #include "vm.hpp"
+#include "util/env.hpp"
 #include <algorithm>
 #include <stdexcept>
 #include <variant>
@@ -368,7 +369,7 @@ std::vector<Slot> VM::invoke(MethodDef* method, ClassDef* klass,
     // prefix include list. Each prefix matches against "klass.method<desc>",
     // so "game" filters by class, "k.a(I)Z" pins exactly one signature, and
     // "m.a" matches every overload of m.a regardless of descriptor.
-    if (const char* tr = std::getenv("J2ME_TRACE_INVOKE")) {
+    if (const char* tr = J2ME_ENV("J2ME_TRACE_INVOKE")) {
         bool emit = true;
         if (tr[0] != '\0' && std::strcmp(tr, "1") != 0) {
             emit = false;
@@ -396,7 +397,7 @@ std::vector<Slot> VM::invoke(MethodDef* method, ClassDef* klass,
     // Targeted arg dump: J2ME_TRACE_ARGS=klass.method<desc>[,...] — prints each
     // call's int args. For diagnosing scene-transition loops where the *value*
     // passed matters, not just the call site.
-    if (const char* targ = std::getenv("J2ME_TRACE_ARGS")) {
+    if (const char* targ = J2ME_ENV("J2ME_TRACE_ARGS")) {
         std::string full = klass->name + "." + method->name + method->descriptor;
         std::string prefixes = targ;
         size_t start = 0;
@@ -461,7 +462,7 @@ std::vector<Slot> VM::invoke(MethodDef* method, ClassDef* klass,
     // Optional: dump return value (int/long only) for matching prefixes.
     // Useful when the value depends on game data and you want to see what
     // came back from a getter. Format: J2ME_TRACE_RET='klass.method...'
-    if (const char* tr = std::getenv("J2ME_TRACE_RET")) {
+    if (const char* tr = J2ME_ENV("J2ME_TRACE_RET")) {
         if (!result.empty()) {
             std::string full = klass->name + "." + method->name + method->descriptor;
             std::string prefixes = tr;
