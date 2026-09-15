@@ -187,6 +187,8 @@ enum Opcode : uint8_t {
     IF_ACMPEQ       = 0xa5,
     IF_ACMPNE       = 0xa6,
     GOTO            = 0xa7,
+    JSR             = 0xa8,
+    RET             = 0xa9,
     TABLESWITCH     = 0xaa,
     LOOKUPSWITCH    = 0xab,
     IRETURN         = 0xac,
@@ -214,6 +216,8 @@ enum Opcode : uint8_t {
     MONITOREXIT     = 0xc3,
     WIDE            = 0xc4,
     MULTIANEWARRAY  = 0xc5,
+    GOTO_W          = 0xc8,
+    JSR_W           = 0xc9,
     IFNULL          = 0xc6,
     IFNONNULL       = 0xc7,
 
@@ -692,6 +696,10 @@ void VM::exec_frame(Frame& f) {
         dispatch_table[IF_ACMPEQ] = &&L_IF_ACMPEQ;
         dispatch_table[IF_ACMPNE] = &&L_IF_ACMPNE;
         dispatch_table[GOTO]      = &&L_GOTO;
+        dispatch_table[GOTO_W]    = &&L_GOTO_W;
+        dispatch_table[JSR]       = &&L_JSR;
+        dispatch_table[JSR_W]     = &&L_JSR_W;
+        dispatch_table[RET]       = &&L_RET;
         dispatch_table[TABLESWITCH]  = &&L_TABLESWITCH;
         dispatch_table[LOOKUPSWITCH] = &&L_LOOKUPSWITCH;
         dispatch_table[RETURN]    = &&L_RETURN;
@@ -1133,6 +1141,40 @@ void VM::exec_frame(Frame& f) {
         L_GOTO: {
             int16_t off = bc_s2(code, f.pc);
             f.pc += off - 1;  // -1 because we already incremented past opcode
+            DISPATCH();
+        }
+
+        L_GOTO_W: {
+            uint32_t base = f.pc - 1;
+            f.pc = static_cast<uint32_t>(static_cast<int32_t>(base) +
+                                         bc_s4(code, f.pc));
+            DISPATCH();
+        }
+
+        // ── jsr / ret ─────────────────────────────────────────────────────────
+        // Subroutines: how javac before Java 6 compiled `finally`, so most
+        // J2ME jars are full of them. jsr pushes a returnAddress — the pc of
+        // the instruction after itself — and branches; ret jumps to the
+        // returnAddress held in a local. Slots are untyped here, so the
+        // address rides in an int slot and astore/wide-astore store it like
+        // any other value, which is exactly what the verifier permits.
+        L_JSR: {
+            uint32_t base = f.pc - 1;
+            int16_t  off  = bc_s2(code, f.pc);
+            f.push_int(static_cast<int32_t>(base + 3));   // after this 3-byte insn
+            f.pc = static_cast<uint32_t>(static_cast<int32_t>(base) + off);
+            DISPATCH();
+        }
+        L_JSR_W: {
+            uint32_t base = f.pc - 1;
+            int32_t  off  = bc_s4(code, f.pc);
+            f.push_int(static_cast<int32_t>(base + 5));   // after this 5-byte insn
+            f.pc = static_cast<uint32_t>(static_cast<int32_t>(base) + off);
+            DISPATCH();
+        }
+        L_RET: {
+            uint8_t idx = bc_u1(code, f.pc);
+            f.pc = static_cast<uint32_t>(f.locals[idx].raw);
             DISPATCH();
         }
 
@@ -1624,7 +1666,30 @@ void VM::exec_frame(Frame& f) {
 
         // ── Type checks ───────────────────────────────────────────────────────
         L_CHECKCAST: {
-            f.pc += 2;  // skip CP index; no-op for now (trust the game)
+            ClassDef* target = resolve_class(*cf_ptr, bc_u2(code, f.pc));
+            f.pc += 2;
+            // checkcast inspects the objectref and leaves it on the stack.
+            if (f.sp > 0 && target) {
+                ObjRef ref = f.peek(0).as_ref();
+                auto* obj = ref != NULL_REF ? m_heap.deref(ref) : nullptr;
+                if (obj && obj->klass) {
+                    bool ok = obj->klass->is_subclass_of(target) ||
+                              obj->klass->implements(target)     ||
+                              target == m_object_class;
+                    // Only trust a *negative* answer when both sides are real
+                    // loaded classes. A stub ClassDef (find_or_stub, no
+                    // backing ClassFile) has no super chain and no interface
+                    // list, so "not a subclass" there means "we can't tell",
+                    // not "definitely not" — throwing on that would break
+                    // every game that casts to a framework type we stub.
+                    if (!ok && obj->klass->source && target->source) {
+                        ClassDef* exk = m_loader.find_or_stub(
+                            "java/lang/ClassCastException");
+                        ObjRef ex = m_heap.alloc_object(exk, 0);
+                        throw JvmException{ex, "ClassCastException"};
+                    }
+                }
+            }
             DISPATCH();
         }
         L_INSTANCEOF: {
@@ -1665,10 +1730,15 @@ void VM::exec_frame(Frame& f) {
             uint8_t wide_op = bc_u1(code, f.pc++);
             uint16_t idx    = bc_u2(code, f.pc); f.pc += 2;
             switch (wide_op) {
-                case ILOAD: case ALOAD: f.push(f.locals[idx]); break;
-                case LLOAD: f.push_long(f.get_long(idx)); break;
-                case ISTORE: case ASTORE: f.locals[idx] = f.pop(); break;
-                case LSTORE: f.set_long(idx, f.pop_long()); break;
+                // FLOAD/DLOAD/FSTORE/DSTORE share the int/long paths — slots
+                // are untyped, only the width matters. They used to fall to
+                // the default below and kill the VM on any method with more
+                // than 255 locals that touched a float or double.
+                case ILOAD: case ALOAD: case FLOAD: f.push(f.locals[idx]); break;
+                case LLOAD: case DLOAD: f.push_long(f.get_long(idx)); break;
+                case ISTORE: case ASTORE: case FSTORE: f.locals[idx] = f.pop(); break;
+                case LSTORE: case DSTORE: f.set_long(idx, f.pop_long()); break;
+                case RET: f.pc = static_cast<uint32_t>(f.locals[idx].raw); break;
                 case IINC: {
                     int16_t c = bc_s2(code, f.pc); f.pc += 2;
                     f.locals[idx].raw += c;
