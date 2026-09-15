@@ -82,6 +82,17 @@ if(EMSCRIPTEN)
     add_link_options(-O2)
 else()
     find_package(ZLIB REQUIRED)
+
+    # Homebrew-on-Linux ships an SDL2 built without a Wayland backend (its
+    # video drivers are x11/offscreen/dummy/evdev only), and CMake finds it
+    # ahead of the distro package because /home/linuxbrew is on the default
+    # prefix path. On a Wayland session that build falls back to XWayland and
+    # then *hangs* inside SDL_CreateWindow — no error, no window, the process
+    # just stops. Prefer the system package; -DJ2ME_ALLOW_BREW_SDL=ON opts out.
+    if(NOT APPLE AND NOT J2ME_ALLOW_BREW_SDL AND EXISTS /home/linuxbrew/.linuxbrew)
+        list(APPEND CMAKE_IGNORE_PREFIX_PATH /home/linuxbrew/.linuxbrew)
+    endif()
+
     find_package(SDL2 REQUIRED)
 
     # SDL2_image may not have a CMake config on all distros — try config first, fall back to pkg-config
