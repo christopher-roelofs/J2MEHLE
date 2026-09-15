@@ -114,7 +114,11 @@ ObjRef Heap::alloc_prim_array(ArrayType type, int32_t length, ClassDef* arr_klas
     }
 
     obj->klass      = arr_klass;
-    obj->gc_flags   = 0;
+    // Primitive payload: the collector must not read these words as refs.
+    // Guarded on the element type rather than set unconditionally — callers
+    // have passed ArrayType::Ref through here, and mis-tagging such an array
+    // would let the collector free objects it still points at.
+    obj->gc_flags   = (type == ArrayType::Ref) ? 0u : HeapObject::kNoRefsBit;
     obj->data_words = static_cast<uint32_t>(align8(data_bytes) / sizeof(int32_t));
     obj->array_length() = length;
     return register_object(obj);
@@ -158,7 +162,7 @@ ObjRef Heap::alloc_long_array(int32_t length, ClassDef* arr_klass) {
     }
 
     obj->klass      = arr_klass;
-    obj->gc_flags   = 0;
+    obj->gc_flags   = HeapObject::kNoRefsBit;   // long[]/double[] payload
     obj->data_words = static_cast<uint32_t>(align8(data_bytes) / sizeof(int32_t));
     obj->array_length() = length;
     return register_object(obj);
@@ -180,24 +184,41 @@ void Heap::mark(ObjRef ref) {
     if (ref == NULL_REF) return;
     if (ref >= m_table.size()) return;
 
-    HeapObject* obj = m_table[ref];
-    if (!obj || obj->is_marked()) return;
-    obj->set_mark();
+    // Iterative, with an explicit worklist reused across cycles. This used to
+    // recurse per edge, so a long linked list or a deep tree could overflow a
+    // green thread's 1 MB C stack mid-collection.
+    m_mark_stack.clear();
+    m_mark_stack.push_back(ref);
 
-    // Conservatively scan all data slots for refs. A proper precise GC
-    // would consult ClassDef::ref_map; this is safe (may keep some ints
-    // alive if they coincidentally match a live ObjRef, but never frees
-    // a real ref).
-    if (!obj->klass) {
-        // Primitive array — no embedded refs.
-        return;
-    }
-    uint32_t n = obj->data_words;
-    const Slot* slots = obj->field_slots();
-    for (uint32_t i = 0; i < n; ++i) {
-        ObjRef child = static_cast<ObjRef>(slots[i].raw);
-        if (child != NULL_REF && child < m_table.size() && m_table[child])
-            mark(child);
+    while (!m_mark_stack.empty()) {
+        ObjRef cur = m_mark_stack.back();
+        m_mark_stack.pop_back();
+
+        HeapObject* obj = m_table[cur];
+        if (!obj || obj->is_marked()) continue;
+        obj->set_mark();
+
+        // Primitive payload (byte[], int[], long[], …). Skipping it is both
+        // correctness and speed: the guard used to be `!obj->klass`, but every
+        // array gets a stub ClassDef from find_or_stub, so klass is never null
+        // and the contents of every byte[] were being scanned as candidate
+        // handles — pixel data and decompression buffers included. That cost a
+        // pass over the whole payload per collection and falsely retained
+        // whatever object a data word happened to alias.
+        if (obj->has_no_refs()) continue;
+
+        // Conservatively scan all data slots for refs. A proper precise GC
+        // would consult ClassDef::ref_map; this is safe (may keep some ints
+        // alive if they coincidentally match a live ObjRef, but never frees
+        // a real ref).
+        uint32_t n = obj->data_words;
+        const Slot* slots = obj->field_slots();
+        for (uint32_t i = 0; i < n; ++i) {
+            ObjRef child = static_cast<ObjRef>(slots[i].raw);
+            if (child != NULL_REF && child < m_table.size() && m_table[child] &&
+                !m_table[child]->is_marked())
+                m_mark_stack.push_back(child);
+        }
     }
 }
 

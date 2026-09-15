@@ -133,6 +133,10 @@ private:
     bool     m_gc_disabled    = false;
     bool     m_gc_in_progress = false;
 
+    // Worklist for the iterative mark phase. A member so its capacity is
+    // reused across collections instead of reallocated each cycle.
+    std::vector<ObjRef>        m_mark_stack;
+
     std::vector<RootCollector> m_root_sources;
     std::vector<FreedFn>       m_sweep_callbacks;
 };

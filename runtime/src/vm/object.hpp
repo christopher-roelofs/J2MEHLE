@@ -25,10 +25,20 @@ struct HeapObject {
     uint32_t  _pad32;
 #endif
 
-    // ── mark bit helpers ────────────────────────────────────────────────────
-    bool is_marked() const { return gc_flags & 1u; }
-    void set_mark()        { gc_flags |=  1u; }
-    void clear_mark()      { gc_flags &= ~1u; }
+    // ── gc_flags ────────────────────────────────────────────────────────────
+    // bit 0: mark, cleared every sweep.
+    // bit 1: NOREFS — the payload is primitive, so the collector must not
+    //        read it as references. Set once at allocation and preserved
+    //        across mark/clear_mark.
+    static constexpr uint32_t kMarkBit   = 1u;
+    static constexpr uint32_t kNoRefsBit = 2u;
+
+    bool is_marked() const { return gc_flags & kMarkBit; }
+    void set_mark()        { gc_flags |=  kMarkBit; }
+    void clear_mark()      { gc_flags &= ~kMarkBit; }
+
+    bool has_no_refs() const { return gc_flags & kNoRefsBit; }
+    void set_no_refs()       { gc_flags |=  kNoRefsBit; }
 
     // ── field access (instance objects) ─────────────────────────────────────
     // Fields are laid out as Slots starting right after the header.
