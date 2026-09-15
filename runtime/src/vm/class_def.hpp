@@ -34,11 +34,19 @@ struct FieldDef {
 
     bool is_static()  const { return access_flags & AccessFlags::STATIC; }
     bool is_ref()     const;   // true if descriptor starts with L or [
-    bool is_long()    const { return descriptor == "J"; }
-    bool is_double()  const { return descriptor == "D"; }
+
+    // Compared character-wise rather than against a string literal: these sit
+    // on the getstatic/putstatic path, which runs them on every execution,
+    // and `descriptor == "J"` costs a strlen plus a call.
+    bool is_long()    const { return descriptor.size() == 1 && descriptor[0] == 'J'; }
+    bool is_double()  const { return descriptor.size() == 1 && descriptor[0] == 'D'; }
+    bool is_wide()    const {
+        return descriptor.size() == 1 &&
+               (descriptor[0] == 'J' || descriptor[0] == 'D');
+    }
 
     // How many Slots this field occupies (1 normally, 2 for long/double)
-    uint32_t slot_count() const { return (is_long() || is_double()) ? 2u : 1u; }
+    uint32_t slot_count() const { return is_wide() ? 2u : 1u; }
 };
 
 // ─── MethodDef ───────────────────────────────────────────────────────────────

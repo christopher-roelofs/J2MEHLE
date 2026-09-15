@@ -231,6 +231,11 @@ enum Opcode : uint8_t {
     // successful execution of the slow form.
     INVOKESTATIC_QUICK  = 0xcd,
     INVOKESPECIAL_QUICK = 0xce,
+    // Same operand (cp_idx). The QUICK forms skip the per-execution
+    // initialize_class() call; the class is guaranteed initialized once the
+    // slow form has run to completion once.
+    GETSTATIC_QUICK     = 0xcf,
+    PUTSTATIC_QUICK     = 0xd0,
 };
 
 // ─── Bytecode read helpers ────────────────────────────────────────────────────
@@ -683,6 +688,8 @@ void VM::exec_frame(Frame& f) {
         dispatch_table[PUTSTATIC] = &&L_PUTSTATIC;
         dispatch_table[GETFIELD]  = &&L_GETFIELD;
         dispatch_table[PUTFIELD]  = &&L_PUTFIELD;
+        dispatch_table[GETSTATIC_QUICK] = &&L_GETSTATIC_QUICK;
+        dispatch_table[PUTSTATIC_QUICK] = &&L_PUTSTATIC_QUICK;
         dispatch_table[GETFIELD_QUICK] = &&L_GETFIELD_QUICK;
         dispatch_table[PUTFIELD_QUICK] = &&L_PUTFIELD_QUICK;
         dispatch_table[INVOKESTATIC_QUICK]  = &&L_INVOKESTATIC_QUICK;
@@ -1148,20 +1155,41 @@ void VM::exec_frame(Frame& f) {
 
         // ── Static fields ─────────────────────────────────────────────────────
         L_GETSTATIC: {
+            uint32_t op_pc = f.pc - 1;
             auto [klass, fd] = resolve_field(*cf_ptr, bc_u2(code, f.pc));
             f.pc += 2;
             initialize_class(klass);
             f.push(klass->static_slot(fd->slot_index));
-            if (fd->is_long() || fd->is_double())
+            if (fd->is_wide())
+                f.push(klass->static_slot(fd->slot_index + 1));
+            // Only quicken once initialize_class has returned successfully,
+            // so a failed class init can't leave a site that skips it forever.
+            code_w[op_pc] = GETSTATIC_QUICK;
+            DISPATCH();
+        }
+        L_GETSTATIC_QUICK: {
+            // resolved_fields[cp_idx] is guaranteed populated and the owning
+            // class initialized — this opcode is only reachable after the slow
+            // form ran. The static_values vector can still be reallocated by a
+            // later stub-field append, so re-read the slot through the class
+            // rather than caching a Slot*.
+            auto& rf = cf_ptr->resolved_fields[bc_u2(code, f.pc)];
+            f.pc += 2;
+            ClassDef* klass = rf.first;
+            FieldDef* fd    = rf.second;
+            f.push(klass->static_slot(fd->slot_index));
+            if (fd->is_wide())
                 f.push(klass->static_slot(fd->slot_index + 1));
             DISPATCH();
         }
         L_PUTSTATIC: {
+            uint32_t op_pc = f.pc - 1;
             auto [klass, fd] = resolve_field(*cf_ptr, bc_u2(code, f.pc));
             f.pc += 2;
             initialize_class(klass);
+            bool trace_field = false;
             int32_t logged_val = 0;
-            if (fd->is_long() || fd->is_double()) {
+            if (fd->is_wide()) {
                 Slot hi = f.pop(), lo = f.pop();
                 klass->static_slot(fd->slot_index    ) = lo;
                 klass->static_slot(fd->slot_index + 1) = hi;
@@ -1182,6 +1210,7 @@ void VM::exec_frame(Frame& f) {
                     size_t e = list.find(',', s);
                     if (e == std::string::npos) e = list.size();
                     if (list.compare(s, e - s, full) == 0) {
+                        trace_field = true;
                         std::fprintf(stderr, "[putstatic] %s = %d  (in %s.%s)\n",
                             full.c_str(), logged_val,
                             f.klass ? f.klass->name.c_str() : "?",
@@ -1190,6 +1219,23 @@ void VM::exec_frame(Frame& f) {
                     }
                     s = e + 1;
                 }
+            }
+            // Skip the rewrite while tracing this field, so later executions
+            // keep hitting the slow path and keep logging.
+            if (!trace_field) code_w[op_pc] = PUTSTATIC_QUICK;
+            DISPATCH();
+        }
+        L_PUTSTATIC_QUICK: {
+            auto& rf = cf_ptr->resolved_fields[bc_u2(code, f.pc)];
+            f.pc += 2;
+            ClassDef* klass = rf.first;
+            FieldDef* fd    = rf.second;
+            if (fd->is_wide()) {
+                Slot hi = f.pop(), lo = f.pop();
+                klass->static_slot(fd->slot_index    ) = lo;
+                klass->static_slot(fd->slot_index + 1) = hi;
+            } else {
+                klass->static_slot(fd->slot_index) = f.pop();
             }
             DISPATCH();
         }
@@ -1211,7 +1257,7 @@ void VM::exec_frame(Frame& f) {
             auto* obj = m_heap.deref(ref);
             if (!obj) throw JvmException{NULL_REF, "NullPointerException"};
             f.push(obj->field(fd->slot_index));
-            bool wide = fd->is_long() || fd->is_double();
+            bool wide = fd->is_wide();
             if (wide) f.push(obj->field(fd->slot_index + 1));
             uint16_t enc = (uint16_t)fd->slot_index | (wide ? 0x8000u : 0u);
             code_w[op_pc    ] = GETFIELD_QUICK;
@@ -1235,7 +1281,7 @@ void VM::exec_frame(Frame& f) {
             uint32_t op_pc = f.pc - 1;
             auto [klass, fd] = resolve_field(*cf_ptr, bc_u2(code, f.pc));
             f.pc += 2;
-            bool wide = fd->is_long() || fd->is_double();
+            bool wide = fd->is_wide();
             int32_t logged_val = 0;
             ObjRef logged_ref = NULL_REF;
             if (wide) {
