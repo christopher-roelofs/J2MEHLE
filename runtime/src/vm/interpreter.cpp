@@ -431,6 +431,28 @@ bool VM::fast_native(Frame& f, MethodDef* method, ClassDef* klass,
     return fast_path_native(*this, f, method, klass, total_slots);
 }
 
+// Simple (package-less) name of a throwable's runtime class, used as
+// JvmException::message.
+//
+// athrow used to hard-code "Java exception thrown", which meant a Java-level
+// `throw new IOException()` carried no type at all. VM::exception_matches
+// compares the catch class's simple name against this message, so every
+// typed handler — catch (IOException e), catch (RecordStoreException e) —
+// failed to match and the throw sailed past it to whatever caught
+// Exception/Throwable next, or out of the method entirely.
+//
+// Lives outside exec_frame so no std::string sits in the computed-goto
+// scope; clang rejects indirect gotos that cross a non-trivial destructor
+// (see the note at L_MULTIANEWARRAY).
+static std::string throwable_type_name(Heap& heap, ObjRef ex) {
+    if (!heap.valid(ex)) return "Java exception thrown";
+    HeapObject* obj = heap.deref(ex);
+    if (!obj || !obj->klass) return "Java exception thrown";
+    const std::string& n = obj->klass->name;
+    size_t slash = n.rfind('/');
+    return slash == std::string::npos ? n : n.substr(slash + 1);
+}
+
 // ─── Main execution loop ──────────────────────────────────────────────────────
 
 bool g_trace = false;
@@ -1518,7 +1540,7 @@ void VM::exec_frame(Frame& f) {
         // ── Exception ─────────────────────────────────────────────────────────
         L_ATHROW: {
             ObjRef ex = f.pop_ref();
-            throw JvmException{ex, "Java exception thrown"};
+            throw JvmException{ex, throwable_type_name(m_heap, ex)};
         }
 
         // ── Monitors (no-op; J2ME games are mostly single-threaded in logic) ──

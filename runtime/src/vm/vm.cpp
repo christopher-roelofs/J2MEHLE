@@ -86,6 +86,22 @@ void VM::initialize_class(ClassDef* klass) {
 
 bool VM::exception_matches(const JvmException& e,
                            const std::string& cn) const {
+    // Real type first. When the throwable is a live heap object we know its
+    // actual class, so walk the super chain and answer exactly — no
+    // heuristics needed. This is the path a bytecode `athrow` takes; without
+    // it a `throw new IOException()` only ever matched catch(Exception) and
+    // friends, because the checks below compare *strings*.
+    //
+    // Without a BIOS jar the thrown class is usually a stub with no super,
+    // in which case this still gets the exact-type case right and the
+    // heuristics below cover the supertype cases.
+    if (m_heap.valid(e.ref)) {
+        if (const HeapObject* obj = m_heap.deref(e.ref); obj && obj->klass) {
+            for (const ClassDef* c = obj->klass; c; c = c->super)
+                if (c->name == cn) return true;
+        }
+    }
+
     // Match java/lang/Exception and java/lang/Throwable to all JvmExceptions,
     // and also match if the catch class's simple name equals the exception
     // message (best-effort — NullPointerException etc.).
