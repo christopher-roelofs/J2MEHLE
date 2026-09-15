@@ -149,8 +149,50 @@ void Display::open(int w, int h, const std::string& title) {
         return;
     }
 
+    // Prefer the native desktop backend before SDL_Init. SDL still defaults to
+    // x11 on a Wayland session, and window creation through XWayland can hang
+    // outright on some driver/SDL combinations — no error, no timeout, the
+    // process simply stops with no window. Explicit SDL_VIDEODRIVER settings
+    // (including dummy, which the headless path and tests rely on) keep
+    // priority: SDL_setenv's final 0 means "do not overwrite".
+    //
+    // Same approach as magicrecomp's mrc_sdl_prepare_video().
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
+    {
+        const char* wl = SDL_getenv("WAYLAND_DISPLAY");
+        if (wl && *wl && !SDL_getenv("SDL_VIDEODRIVER")) {
+            // Comma-separated preference lists need SDL 2.0.22+; older SDL
+            // takes a single name, so fall back to wayland alone rather than
+            // handing it a string it will not parse.
+            SDL_version v;
+            SDL_GetVersion(&v);
+            const char* drivers =
+                SDL_VERSIONNUM(v.major, v.minor, v.patch) >= SDL_VERSIONNUM(2, 0, 22)
+                    ? "wayland,x11" : "wayland";
+            SDL_setenv("SDL_VIDEODRIVER", drivers, 0);
+            std::fprintf(stderr, "[display] Wayland session — preferring '%s'\n", drivers);
+        }
+    }
+#endif
+
+    // Progress trace for window bring-up. These calls can *block* rather
+    // than fail on a misconfigured SDL (a build with no usable video backend,
+    // or a compositor that never answers), and a blocked SDL_Init looks
+    // exactly like a hung game: the last thing in the log is whatever the
+    // MIDlet did before its first paint. Naming each step makes the
+    // difference visible without a debugger.
+    std::fprintf(stderr, "[display] SDL_Init(video|events|audio)...\n");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_AUDIO) < 0)
         throw std::runtime_error(std::string("SDL_Init: ") + SDL_GetError());
+    {
+        const char* drv = SDL_GetCurrentVideoDriver();
+        int n = SDL_GetNumVideoDrivers();
+        std::fprintf(stderr, "[display] SDL_Init ok — video driver '%s' (%d available:",
+                     drv ? drv : "(none)", n);
+        for (int i = 0; i < n; ++i)
+            std::fprintf(stderr, " %s", SDL_GetVideoDriver(i));
+        std::fprintf(stderr, ")\n");
+    }
 
     // Compositor-scale compensation: on GNOME/KDE Wayland with HiDPI scaling
     // (including XWayland), SDL reports window size N but mouse events arrive
@@ -162,9 +204,12 @@ void Display::open(int w, int h, const std::string& title) {
     if (const char* env = std::getenv("J2ME_SCALE")) {
         double v = std::atof(env);
         if (v > 0.1) m_mouse_scale = v;
-    } else if (std::getenv("WAYLAND_DISPLAY")) {
-        m_mouse_scale = 2.0;
     }
+    // The remaining compensation is derived after the renderer exists, from
+    // the real ratio between renderer pixels and window coordinates. It used
+    // to be a hardcoded 2.0 whenever WAYLAND_DISPLAY was set, which assumed a
+    // 200% XWayland session; on a natively-Wayland 125% output the true ratio
+    // is 1.25, and the constant put every touch in the wrong place.
 
     // Scale the window to ~75% of screen height, maintaining aspect ratio.
     // Window height includes the overlay strip so the keypad has real pixels
@@ -202,12 +247,20 @@ void Display::open(int w, int h, const std::string& title) {
     // X11. The SDL renderer still works alongside M3G's context — they both
     // target the same window and SDL_GL_MakeCurrent selects which is active
     // at any moment.
+    // No SDL_WINDOW_ALLOW_HIGHDPI. flush() computes its destination rects in
+    // window coordinates (SDL_GetWindowSize), so the renderer's pixel size has
+    // to match the window's. With HiDPI allowed on a fractionally-scaled
+    // Wayland output the renderer came back 399x810 against a 319x648 window,
+    // and the game drew into the top-left of it with black to the right and
+    // below. Giving up the crisper upscale keeps the two coordinate spaces
+    // identical, which is what every layout and hit-test here assumes.
+    Uint32 win_flags = SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
+    std::fprintf(stderr, "[display] SDL_CreateWindow %dx%d (OpenGL)...\n", win_w, win_h);
     m_window = SDL_CreateWindow(
         title.c_str(),
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         win_w, win_h,
-        SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
-        SDL_WINDOW_OPENGL);
+        win_flags | SDL_WINDOW_OPENGL);
     if (!m_window) {
         // No GL on this video driver (e.g. SDL_VIDEODRIVER=dummy). Retry
         // without the flag: 2D games are unaffected, only M3G loses its
@@ -218,10 +271,11 @@ void Display::open(int w, int h, const std::string& title) {
             title.c_str(),
             SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
             win_w, win_h,
-            SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+            SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE);
     }
     if (!m_window)
         throw std::runtime_error(std::string("SDL_CreateWindow: ") + SDL_GetError());
+    std::fprintf(stderr, "[display] window created; SDL_CreateRenderer...\n");
 
     m_renderer = SDL_CreateRenderer(m_window, -1,
                      SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
@@ -249,6 +303,17 @@ void Display::open(int w, int h, const std::string& title) {
     // compositor pixels) and map clicks against it directly.
     int sdlw = 0, sdlh = 0;
     SDL_GetWindowSize(m_window, &sdlw, &sdlh);
+    if (!std::getenv("J2ME_SCALE")) {
+        int ow = 0, oh = 0;
+        SDL_GetRendererOutputSize(m_renderer, &ow, &oh);
+        if (ow > 0 && sdlw > 0) {
+            double ratio = (double)ow / (double)sdlw;
+            // Only compensate for a real split; ignore rounding noise.
+            m_mouse_scale = (ratio > 1.01 || ratio < 0.99) ? ratio : 1.0;
+        }
+        std::fprintf(stderr, "[display] window=%dx%d renderer=%dx%d mouse_scale=%.2f\n",
+                     sdlw, sdlh, ow, oh, m_mouse_scale);
+    }
     m_mouse_range_w = (int)(sdlw / m_mouse_scale);
     m_mouse_range_h = (int)(sdlh / m_mouse_scale);
     if (m_mouse_range_w <= 0) m_mouse_range_w = w;
