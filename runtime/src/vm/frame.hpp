@@ -1,7 +1,7 @@
 #pragma once
 #include "value.hpp"
 #include "class_def.hpp"
-#include <vector>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 
@@ -24,33 +24,54 @@ namespace frame_detail {
 
 // ─── Frame ───────────────────────────────────────────────────────────────────
 // One activation record: a method call in progress.
-// Locals and operand stack are fixed-size (from Code attribute max_locals /
-// max_stack) so there's no dynamic allocation during execution.
+//
+// Locals and operand stack are NOT owned by the Frame. Both point into the
+// running thread's slot arena (JavaThread::slot_arena), carved out by
+// VM::invoke_into's SlotScope and released when that scope exits. Frames are
+// strictly LIFO, so the arena is just a bump pointer.
+//
+// These used to be two std::vectors sized from the Code attribute's
+// max_locals / max_stack, which cost two malloc/free pairs on *every* Java
+// method call — the single largest allocation source in the interpreter.
+// Carving them out of a per-thread arena makes a call a pointer bump plus a
+// memset of the frame's own slots.
+//
+// Consequences worth knowing:
+//   - Frame is trivially copyable. Moving one into/out of the frame deque
+//     copies ~40 bytes and owns nothing, so there is no destructor ordering
+//     to worry about on the exception path.
+//   - A Frame is only valid while its SlotScope is alive. Read a completed
+//     frame's return value before that scope exits (VM::invoke_into does).
+//   - The arena is per-thread, and only one green thread runs at a time, so
+//     no synchronisation is needed.
 
 struct Frame {
     MethodDef*  method  = nullptr;
     ClassDef*   klass   = nullptr;   // class that owns the method
     uint32_t    pc      = 0;
 
-    std::vector<Slot> locals;   // size = max_locals
-    std::vector<Slot> stack;    // size = max_stack (pre-allocated)
-    uint32_t          sp = 0;   // operand stack depth
+    Slot*    locals  = nullptr;   // nlocals slots, arena-owned
+    Slot*    stack   = nullptr;   // nstack slots, immediately after locals
+    uint32_t nlocals = 0;         // = max_locals
+    uint32_t nstack  = 0;         // = max_stack (operand stack capacity)
+    uint32_t sp      = 0;         // operand stack depth
 
     Frame() = default;
-    Frame(MethodDef* m, ClassDef* k) : method(m), klass(k) {
-        if (m && m->code) {
-            locals.resize(m->code->max_locals);
-            stack.resize(m->code->max_stack);
-        } else {
-            // Native frame: give it a small stack so natives can push return values
-            stack.resize(8);
-        }
-    }
+
+    // `slots` must point at (n_locals + n_stack) zeroed slots in the
+    // owning thread's arena. Zeroed matters: the GC scans every local
+    // conservatively, so a leftover slot from a previous frame could
+    // resurrect a stale ObjRef.
+    Frame(MethodDef* m, ClassDef* k, Slot* slots,
+          uint32_t n_locals, uint32_t n_stack)
+        : method(m), klass(k),
+          locals(slots), stack(slots + n_locals),
+          nlocals(n_locals), nstack(n_stack) {}
 
     // ── Operand stack ─────────────────────────────────────────────────────────
 
     void push(Slot s) {
-        if (__builtin_expect(sp >= static_cast<uint32_t>(stack.size()), 0))
+        if (__builtin_expect(sp >= nstack, 0))
             frame_detail::overflow(sp);
         stack[sp++] = s;
     }
@@ -77,7 +98,7 @@ struct Frame {
     // cheaper than two pop()/push() calls — pop_long was ~3% of CPU on
     // long-heavy workloads (audio mix-time math, RMS timestamp checks).
     void push_long(int64_t v) {
-        if (__builtin_expect(sp + 2 > static_cast<uint32_t>(stack.size()), 0))
+        if (__builtin_expect(sp + 2 > nstack, 0))
             frame_detail::overflow(sp);
         Slot2 s = Slot2::from_long(v);
         stack[sp++].raw = s.lo;
@@ -91,7 +112,7 @@ struct Frame {
         return s.as_long();
     }
     void push_double(double v) {
-        if (__builtin_expect(sp + 2 > static_cast<uint32_t>(stack.size()), 0))
+        if (__builtin_expect(sp + 2 > nstack, 0))
             frame_detail::overflow(sp);
         Slot2 s = Slot2::from_double(v);
         stack[sp++].raw = s.lo;

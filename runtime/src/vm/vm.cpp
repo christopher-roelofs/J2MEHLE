@@ -1,5 +1,6 @@
 #include "vm.hpp"
 #include "util/env.hpp"
+#include <cstring>
 #include <algorithm>
 #include <stdexcept>
 #include <variant>
@@ -45,8 +46,13 @@ void VM::register_default_roots() {
         scheduler.for_each_thread([&](JavaThread* t) {
             if (t->java_ref != NULL_REF) mark(t->java_ref);
             if (t->wait_on != NULL_REF)  mark(t->wait_on);
+            // locals/stack are raw pointers into t->slot_arena now, so the
+            // counts come from the Frame rather than a vector's size. Scans
+            // exactly the same slots as before: all of locals, and the live
+            // part of the operand stack.
             for (Frame& f : t->frames) {
-                for (const Slot& s : f.locals) mark(static_cast<ObjRef>(s.raw));
+                for (uint32_t i = 0; i < f.nlocals; ++i)
+                    mark(static_cast<ObjRef>(f.locals[i].raw));
                 for (uint32_t i = 0; i < f.sp; ++i)
                     mark(static_cast<ObjRef>(f.stack[i].raw));
             }
@@ -346,31 +352,76 @@ VM::MethodRef VM::resolve_method_slow(const ClassFile& cf, uint16_t idx) {
 
 // ─── Invocation ───────────────────────────────────────────────────────────────
 
-// Return 0, 1, or 2 slots from a completed frame based on the method return type.
-static std::vector<Slot> slots_from_frame(Frame& fr, MethodDef* method) {
+// Copy the 0, 1, or 2 return slots out of a completed frame, per the method's
+// return type. `out` must have room for 2. Returns how many were written.
+static uint32_t slots_from_frame(const Frame& fr, MethodDef* method, Slot* out) {
     using RT = MethodDef::RetType;
-    auto result = [&]() -> std::vector<Slot> {
-        switch (method->ret_type) {
-        case RT::Void:   return {};
-        case RT::Long:
-        case RT::Double:
-            if (fr.sp >= 2)
-                return { fr.stack[fr.sp - 2], fr.stack[fr.sp - 1] };  // lo, hi
-            return {};
-        default:  // Int, Float, Ref
-            if (fr.sp >= 1)
-                return { fr.stack[fr.sp - 1] };
-            return {};
+    switch (method->ret_type) {
+    case RT::Void:
+        return 0;
+    case RT::Long:
+    case RT::Double:
+        if (fr.sp >= 2) {
+            out[0] = fr.stack[fr.sp - 2];   // lo
+            out[1] = fr.stack[fr.sp - 1];   // hi
+            return 2;
         }
-    }();
-    // Debug: log when a non-void method returns 0 slots (unexpected)
-    if (result.empty() && method->ret_type != RT::Void) {
-        fprintf(stderr, "[vm] WARNING: %s.%s%s ret=%d sp=%u returned 0 slots!\n",
-                method->owner ? method->owner->name.c_str() : "?",
-                method->name.c_str(), method->descriptor.c_str(),
-                (int)method->ret_type, fr.sp);
+        break;
+    default:  // Int, Float, Ref
+        if (fr.sp >= 1) {
+            out[0] = fr.stack[fr.sp - 1];
+            return 1;
+        }
+        break;
     }
-    return result;
+    // Debug: log when a non-void method returns 0 slots (unexpected)
+    fprintf(stderr, "[vm] WARNING: %s.%s%s ret=%d sp=%u returned 0 slots!\n",
+            method->owner ? method->owner->name.c_str() : "?",
+            method->name.c_str(), method->descriptor.c_str(),
+            (int)method->ret_type, fr.sp);
+    return 0;
+}
+
+// ─── Slot arena scope ────────────────────────────────────────────────────────
+// Bump-allocates a frame's locals + operand stack out of the running thread's
+// arena and rewinds on scope exit — including when an exception unwinds
+// through it, which is what keeps the arena balanced on the throw path.
+namespace {
+struct SlotScope {
+    JavaThread* t;
+    uint32_t    saved;
+
+    explicit SlotScope(JavaThread* th) : t(th), saved(th->slot_top) {}
+    ~SlotScope() { t->slot_top = saved; }
+    SlotScope(const SlotScope&)            = delete;
+    SlotScope& operator=(const SlotScope&) = delete;
+
+    // Returns nullptr when the arena is exhausted.
+    Slot* alloc(uint32_t n) {
+        if (static_cast<size_t>(t->slot_top) + n > t->slot_arena.size())
+            return nullptr;
+        Slot* p = t->slot_arena.data() + t->slot_top;
+        t->slot_top += n;
+        // Frames must start zeroed. The GC scans every local conservatively,
+        // so a leftover slot from a previously popped frame could otherwise
+        // resurrect a stale ObjRef — and bytecode reading an uninitialised
+        // local should see 0, as it did when locals were a fresh vector.
+        std::memset(p, 0, static_cast<size_t>(n) * sizeof(Slot));
+        return p;
+    }
+};
+}  // namespace
+
+// Operand-stack slots handed to a native's scratch Frame. Natives push at
+// most a long/double (2 slots); 8 leaves headroom for the few that stage
+// intermediate values.
+static constexpr uint32_t kNativeFrameSlots = 8;
+
+[[noreturn]] static void throw_stack_overflow(VM& v, MethodDef* method) {
+    ClassDef* k  = v.loader().find_or_stub("java/lang/StackOverflowError");
+    ObjRef    ex = v.heap().alloc_object(k, 0);
+    throw JvmException{ex, "StackOverflowError",
+                       method ? method->name : std::string{}};
 }
 
 std::vector<Slot> VM::invoke(MethodDef* method, ClassDef* klass,
@@ -378,8 +429,18 @@ std::vector<Slot> VM::invoke(MethodDef* method, ClassDef* klass,
     return invoke(method, klass, std::span<const Slot>(args));
 }
 
+// Thin wrapper kept for the ~30 native call sites that want a vector back
+// (only one of them actually reads it). The interpreter goes straight to
+// invoke_into so a Java-to-Java call allocates nothing.
 std::vector<Slot> VM::invoke(MethodDef* method, ClassDef* klass,
                              std::span<const Slot> args) {
+    Slot out[2];
+    uint32_t n = invoke_into(method, klass, args, out);
+    return std::vector<Slot>(out, out + n);
+}
+
+uint32_t VM::invoke_into(MethodDef* method, ClassDef* klass,
+                         std::span<const Slot> args, Slot* out) {
     // Method-invocation tracer. J2ME_TRACE_INVOKE=1 prints every call;
     // a non-empty value other than "1" treats it as a comma-separated
     // prefix include list. Each prefix matches against "klass.method<desc>",
@@ -436,29 +497,47 @@ std::vector<Slot> VM::invoke(MethodDef* method, ClassDef* klass,
         }
     }
 
+    // Every frame's locals + operand stack come out of the running thread's
+    // slot arena. The scope rewinds the bump pointer on the way out, normal
+    // return or exception alike.
+    JavaThread* self = scheduler.current();
+    if (!self)
+        throw std::runtime_error("invoke() with no current thread: " +
+                                 klass->name + "." + method->name);
+    SlotScope scope(self);
+
     if (method->is_native()) {
         if (!method->native_impl)
             throw std::runtime_error("Unimplemented native: " +
                                      klass->name + "." + method->name + method->descriptor);
-        Frame tmp(method, klass);
+        Slot* slots = scope.alloc(kNativeFrameSlots);
+        if (!slots) throw_stack_overflow(*this, method);
+        Frame tmp(method, klass, slots, /*n_locals=*/0, kNativeFrameSlots);
         // native_impl takes span<Slot>; cast away const — natives may reuse
         // the buffer but our interpreter owns the backing memory.
         method->native_impl(*this, tmp,
                             std::span<Slot>(const_cast<Slot*>(args.data()), args.size()));
-        return slots_from_frame(tmp, method);
+        return slots_from_frame(tmp, method, out);
     }
 
     if (!method->code)
         throw std::runtime_error("Abstract method called: " +
                                  klass->name + "." + method->name);
 
-    Frame frame(method, klass);
-    // Copy args into locals
-    for (size_t i = 0; i < args.size(); ++i)
+    const uint32_t n_locals = method->code->max_locals;
+    const uint32_t n_stack  = method->code->max_stack;
+    Slot* slots = scope.alloc(n_locals + n_stack);
+    if (!slots) throw_stack_overflow(*this, method);
+    Frame frame(method, klass, slots, n_locals, n_stack);
+    // Copy args into locals. Clamped: a descriptor claiming more argument
+    // slots than max_locals would otherwise write straight through into the
+    // operand stack area (and, before the arena, off the end of a vector).
+    size_t n_args = args.size() < n_locals ? args.size() : n_locals;
+    for (size_t i = 0; i < n_args; ++i)
         frame.locals[i] = args[i];
 
     auto& stk = call_stack();
-    stk.push_back(std::move(frame));
+    stk.push_back(frame);
     try {
         exec_frame(stk.back());
     } catch (...) {
@@ -471,15 +550,18 @@ std::vector<Slot> VM::invoke(MethodDef* method, ClassDef* klass,
         stk.pop_back();
         throw;
     }
-    Frame completed = std::move(stk.back());
+    // Frame is trivially copyable and owns nothing; its slots stay valid
+    // until `scope` rewinds the arena at the end of this function, which is
+    // after slots_from_frame has read the return value out of them.
+    Frame completed = stk.back();
     stk.pop_back();
 
-    auto result = slots_from_frame(completed, method);
+    uint32_t n_ret = slots_from_frame(completed, method, out);
     // Optional: dump return value (int/long only) for matching prefixes.
     // Useful when the value depends on game data and you want to see what
     // came back from a getter. Format: J2ME_TRACE_RET='klass.method...'
     if (const char* tr = J2ME_ENV("J2ME_TRACE_RET")) {
-        if (!result.empty()) {
+        if (n_ret > 0) {
             std::string full = klass->name + "." + method->name + method->descriptor;
             std::string prefixes = tr;
             size_t s = 0;
@@ -489,14 +571,14 @@ std::vector<Slot> VM::invoke(MethodDef* method, ClassDef* klass,
                 std::string p = prefixes.substr(s, e - s);
                 if (!p.empty() && full.compare(0, p.size(), p) == 0) {
                     std::fprintf(stderr, "[ret] %s -> %d\n",
-                                 full.c_str(), result[0].as_int());
+                                 full.c_str(), out[0].as_int());
                     break;
                 }
                 s = e + 1;
             }
         }
     }
-    return result;
+    return n_ret;
 }
 
 // ─── set_static ──────────────────────────────────────────────────────────────

@@ -54,6 +54,21 @@ struct JavaThread {
     // owns its own frame deque so pushes/pops on one don't disturb another.
     std::deque<Frame> frames;
 
+    // Slot arena: backing storage for every Frame's locals + operand stack.
+    // Sized once at spawn and never resized, because live Frames hold raw
+    // Slot* into it. VM::invoke_into bump-allocates from `slot_top` and
+    // restores it on scope exit, so this is a plain LIFO stack.
+    //
+    // kSlotArenaSlots is deliberately larger than the C stack can make use
+    // of: at roughly 800 bytes of C stack per Java frame, a 1 MiB thread
+    // stack tops out near 1300 nested frames, which would need ~200 slots
+    // each to exhaust this. In practice the C stack runs out first, so
+    // arena exhaustion (reported as StackOverflowError) is a backstop
+    // rather than a new limit.
+    static constexpr size_t kSlotArenaSlots = 256 * 1024;   // 1 MiB of Slots
+    std::vector<Slot> slot_arena;
+    uint32_t          slot_top = 0;
+
     // Scheduling
     State     state       = State::Ready;
     uint64_t  wake_at_ms  = 0;        // for Sleeping; absolute timestamp

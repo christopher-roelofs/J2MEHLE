@@ -420,10 +420,16 @@ static void do_invoke(VM& vm, Frame& f,
     // vm.invoke may re-enter the interpreter and push new frames, but our
     // caller's frame won't be relocated (m_call_stack uses std::deque which
     // keeps pointers stable across push_back/pop_back).
-    auto result = vm.invoke(method, klass,
-                            std::span<const Slot>(args_ptr, total_slots));
+    // invoke_into writes the return slots into `ret` (on the C stack, so it
+    // can't alias the slot arena that args_ptr points into) instead of
+    // handing back a std::vector. Together with the arena-backed Frame this
+    // takes a Java-to-Java call from three malloc/free pairs to zero.
+    Slot ret[2];
+    uint32_t n_ret = vm.invoke_into(method, klass,
+                                    std::span<const Slot>(args_ptr, total_slots),
+                                    ret);
     f.sp -= total_slots;
-    for (auto& s : result) f.push(s);
+    for (uint32_t i = 0; i < n_ret; ++i) f.push(ret[i]);
 }
 
 bool VM::fast_native(Frame& f, MethodDef* method, ClassDef* klass,

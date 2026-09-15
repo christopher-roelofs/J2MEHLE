@@ -225,6 +225,9 @@ JavaThread* Scheduler::spawn(ObjRef java_ref, std::function<void()> entry) {
     auto thr = std::make_unique<JavaThread>();
     thr->java_ref = java_ref;
     thr->entry    = std::move(entry);
+    // Frames carve their locals + operand stack out of here. Allocated once
+    // and never resized — Frame holds raw Slot* into it.
+    thr->slot_arena.resize(JavaThread::kSlotArenaSlots);
 
 #ifdef __ANDROID__
     // pthread manages its own stack; we record kStackSize so

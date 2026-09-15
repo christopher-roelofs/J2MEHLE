@@ -53,6 +53,13 @@ public:
     std::vector<Slot> invoke(MethodDef* method, ClassDef* klass,
                              std::span<const Slot> args);
 
+    // Allocation-free invoke: writes the 0/1/2 return slots into `out` (which
+    // must have room for 2) and returns how many were written. Both invoke()
+    // overloads are thin wrappers; the interpreter calls this directly so a
+    // Java-to-Java call allocates nothing at all.
+    uint32_t invoke_into(MethodDef* method, ClassDef* klass,
+                         std::span<const Slot> args, Slot* out);
+
     // ── Class lifecycle ───────────────────────────────────────────────────────
 
     // Run <clinit> if it hasn't been run yet for this class.
