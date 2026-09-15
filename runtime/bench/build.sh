@@ -31,7 +31,8 @@ for n in "${names[@]}"; do
     # MIDlet-1: <display name>, <icon>, <main class> — the third field is what
     # detect_midlet_class() reads out of the manifest.
     printf 'MIDlet-1: %s, , %s\n' "$n" "$n" > "classes/$n.mf"
-    ( cd classes && jar cfm "../$n.jar" "$n.mf" "$n.class" )
+    # $n$*.class picks up nested classes (VirtBench's Op/Add/Xor/Base/Derived).
+    ( cd classes && jar cfm "../$n.jar" "$n.mf" "$n.class" $(ls "$n"\$*.class 2>/dev/null) )
     echo "built $n.jar"
 done
 

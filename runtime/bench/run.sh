@@ -50,7 +50,7 @@ while [ $# -gt 0 ]; do
 done
 
 [ $# -ge 1 ] || { echo "run.sh: need at least one j2me binary (see -h)" >&2; exit 2; }
-[ ${#benches[@]} -gt 0 ] || benches=(CallBench LoopBench)
+[ ${#benches[@]} -gt 0 ] || benches=(CallBench VirtBench FieldBench ArrayBench AllocBench LoopBench)
 
 # GNU time, for user CPU. bash's builtin `time` cannot be redirected per-run.
 TIME=/usr/bin/time
@@ -70,8 +70,16 @@ trap 'rm -f "$samples"' EXIT
 # One sample: user CPU seconds for one run. The VM writes its stub report to
 # stderr, so fold stderr into the pipe (where GNU time also writes) and keep
 # only the bare number.
+# A benchmark may ship a <name>.env of KEY=VALUE lines (AllocBench uses it to
+# pin the collection count with J2ME_GC_FORCE_EVERY, so GC work does not drift
+# with the allocation threshold).
 sample() {
-    "$TIME" -f "%U" "$1" "$2.jar" --headless --quiet 2>&1 >/dev/null \
+    local envs=()
+    [ -f "$2.env" ] && while read -r kv; do
+        case "$kv" in ''|'#'*) ;; *) envs+=("$kv") ;; esac
+    done < "$2.env"
+    env "${envs[@]+"${envs[@]}"}" \
+        "$TIME" -f "%U" "$1" "$2.jar" --headless --quiet 2>&1 >/dev/null \
         | grep -E '^[0-9]+\.[0-9]+$' | tail -1
 }
 

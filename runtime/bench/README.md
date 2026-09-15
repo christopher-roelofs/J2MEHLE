@@ -27,7 +27,15 @@ The JARs are committed (under 1 KB each) so this runs without a JDK.
 | | what it does | reads as |
 |---|---|---|
 | `CallBench` | 3M iterations × 4 Java-to-Java calls | the invoke path |
-| `LoopBench` | the same arithmetic, zero calls | control — should stay flat |
+| `VirtBench` | 2M iterations × 2 interface + 1 virtual call | dispatch / inline cache |
+| `FieldBench` | 2M iterations of getfield/putfield + getstatic/putstatic | field access |
+| `ArrayBench` | 400K iterations allocating 3 arrays + an `ldc` string | array + constant-pool paths |
+| `AllocBench` | 100K allocations with 4 MB of live `byte[]` | allocation and GC marking |
+| `LoopBench` | the same arithmetic as CallBench, zero calls | control — should stay flat |
+
+A benchmark may ship a `<name>.env` of `KEY=VALUE` lines that `run.sh` applies
+to its runs. `AllocBench.env` pins `J2ME_GC_FORCE_EVERY` so the collection
+count is fixed rather than drifting with the allocation threshold.
 
 `LoopBench` is the part that makes a result trustworthy. A change confined to
 the call path should move `CallBench` and leave `LoopBench` alone. If both
