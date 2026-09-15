@@ -1532,7 +1532,19 @@ void VM::exec_frame(Frame& f) {
             ObjRef ref = f.pop_ref();
             if (ref == NULL_REF) { f.push_int(0); DISPATCH(); }
             auto* obj = m_heap.deref(ref);
-            bool result = obj && obj->klass && obj->klass->is_subclass_of(target);
+            // is_subclass_of only walks the super chain, so this used to
+            // answer `false` for every interface test — `o instanceof
+            // Runnable` / `instanceof CommandListener` never fired.
+            // ClassDef::implements() does the interface walk; it existed
+            // but nothing called it.
+            //
+            // Arrays are handled by the m_object_class arm: their ClassDef
+            // is a stub with no super, but per JVMS every array is an
+            // instance of Object.
+            bool result = obj && obj->klass &&
+                          (obj->klass->is_subclass_of(target) ||
+                           obj->klass->implements(target)     ||
+                           target == m_object_class);
             f.push_int(result ? 1 : 0);
             DISPATCH();
         }
