@@ -148,6 +148,13 @@ struct ClassFile {
     mutable std::vector<std::pair<ClassDef*, FieldDef*>>  resolved_fields;
     mutable std::vector<std::pair<ClassDef*, MethodDef*>> resolved_methods;
     mutable std::vector<ClassDef*>                        resolved_classes;
+    // Interned ObjRef for a CpString, so LDC stops re-copying the UTF-8 and
+    // re-hashing it against the intern pool. Safe to hold: the intern pool is
+    // a permanent GC root, so the handle never goes stale.
+    mutable std::vector<uint32_t>                         resolved_strings;
+    // Array ClassDef for an ANEWARRAY site — the "[L<element>;" class. Built
+    // by string concatenation on every execution before this.
+    mutable std::vector<ClassDef*>                        resolved_array_classes;
 
     uint16_t access_flags;
     std::string this_class;              // resolved class name (slashes)

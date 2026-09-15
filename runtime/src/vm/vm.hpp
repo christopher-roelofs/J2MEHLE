@@ -194,6 +194,19 @@ private:
     // The invokevirtual inline cache now lives on CodeAttribute::vcache,
     // direct-mapped by call-site pc — an array index rather than the hash
     // lookup this map required on every virtual call.
+
+    // Primitive array classes by JVM atype code (4..11, per ArrayType).
+    // NEWARRAY looked these up by name on every execution.
+    ClassDef* m_prim_array_classes[12] = {};
+
+public:
+    // Cached "[B" / "[I" / … ClassDef for a newarray atype.
+    ClassDef* prim_array_class(uint8_t atype, const char* name) {
+        if (__builtin_expect(atype > 11, 0)) return m_loader.find_or_stub(name);
+        ClassDef*& slot = m_prim_array_classes[atype];
+        if (__builtin_expect(!slot, 0)) slot = m_loader.find_or_stub(name);
+        return slot;
+    }
 private:
 
 public:

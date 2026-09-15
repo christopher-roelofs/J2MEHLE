@@ -258,14 +258,23 @@ static inline int32_t  bc_s4(const uint8_t* c, uint32_t pc) {
 // ─── LDC helper ───────────────────────────────────────────────────────────────
 
 static void exec_ldc(VM& vm, Frame& f, const ClassFile& cf, uint16_t cp_idx) {
+    // String constants resolve once. Previously every execution copied the
+    // UTF-8 out of the constant pool and re-hashed it against the intern pool.
+    // Caching the handle is safe because the intern pool is a permanent GC
+    // root, so an interned String is never collected.
+    if (ObjRef cached = cf.resolved_strings[cp_idx]) {
+        f.push_ref(cached);
+        return;
+    }
     const auto& entry = cf.constant_pool.at(cp_idx);
     if (auto* v = std::get_if<CpInteger>(&entry)) {
         f.push_int(v->value);
     } else if (auto* v = std::get_if<CpFloat>(&entry)) {
         f.push_float(v->value);
     } else if (auto* v = std::get_if<CpString>(&entry)) {
-        std::string s = cf.utf8(v->string_index);
-        f.push_ref(vm.new_string(s));
+        ObjRef r = vm.new_string(cf.utf8(v->string_index));
+        cf.resolved_strings[cp_idx] = r;
+        f.push_ref(r);
     } else if (auto* v = std::get_if<CpLong>(&entry)) {
         f.push_long(v->value);
     } else if (auto* v = std::get_if<CpDouble>(&entry)) {
@@ -1478,23 +1487,28 @@ void VM::exec_frame(Frame& f) {
                 case ArrayType::Long:    arr_name = "[J"; break;
                 default:                 arr_name = "[B"; break;
             }
+            ClassDef* arr_klass = prim_array_class(atype, arr_name);
             ObjRef arr;
             if (at == ArrayType::Long || at == ArrayType::Double)
-                arr = m_heap.alloc_long_array(length,
-                          m_loader.find_or_stub(arr_name));
+                arr = m_heap.alloc_long_array(length, arr_klass);
             else
-                arr = m_heap.alloc_prim_array(at, length,
-                          m_loader.find_or_stub(arr_name));
+                arr = m_heap.alloc_prim_array(at, length, arr_klass);
             if (arr == NULL_REF) throw_oom("OutOfMemoryError: array allocation");
             f.push_ref(arr);
             DISPATCH();
         }
         L_ANEWARRAY: {
-            ClassDef* elem = resolve_class(*cf_ptr, bc_u2(code, f.pc));
+            uint16_t cp_idx = bc_u2(code, f.pc);
             f.pc += 2;
+            // Cached: this used to build the "[L<element>;" string and hash it
+            // through find_or_stub on every single execution.
+            ClassDef*& arr_klass = cf_ptr->resolved_array_classes[cp_idx];
+            if (__builtin_expect(!arr_klass, 0)) {
+                ClassDef* elem = resolve_class(*cf_ptr, cp_idx);
+                arr_klass = m_loader.find_or_stub("[L" + elem->name + ";");
+            }
             int32_t length = f.pop_int();
-            ObjRef arr = m_heap.alloc_ref_array(length,
-                             m_loader.find_or_stub("[L" + elem->name + ";"));
+            ObjRef arr = m_heap.alloc_ref_array(length, arr_klass);
             if (arr == NULL_REF) throw_oom("OutOfMemoryError: array allocation");
             f.push_ref(arr);
             DISPATCH();

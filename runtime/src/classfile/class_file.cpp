@@ -234,6 +234,8 @@ ClassFile parse_class_file(std::span<const uint8_t> data) {
     cf.resolved_fields.assign(n,  {nullptr, nullptr});
     cf.resolved_methods.assign(n, {nullptr, nullptr});
     cf.resolved_classes.assign(n, nullptr);
+    cf.resolved_strings.assign(n, 0u);          // 0 == NULL_REF == unresolved
+    cf.resolved_array_classes.assign(n, nullptr);
 
     cf.access_flags = r.u2();
     cf.this_class   = cf.class_name(r.u2());
