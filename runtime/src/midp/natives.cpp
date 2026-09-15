@@ -2527,17 +2527,49 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
             int32_t n  = args[4].as_int();
             HeapObject* s = v.heap().deref(src);
             HeapObject* d = v.heap().deref(dst);
-            if (!s || !d || n <= 0) return;
-            std::string kname = s->klass ? s->klass->name : "";
-            if (kname == "[B") {
-                std::memmove(d->array_bytes()  + dp, s->array_bytes()  + sp, n);
-            } else if (kname == "[C" || kname == "[S") {
-                std::memmove(d->array_shorts() + dp, s->array_shorts() + sp, n * 2);
-            } else if (kname == "[J") {
-                std::memmove(d->array_longs()  + dp, s->array_longs()  + sp, n * 8);
-            } else {
-                std::memmove(d->array_slots()  + dp, s->array_slots()  + sp, n * sizeof(Slot));
+            if (!s || !d) throw JvmException{NULL_REF, "NullPointerException"};
+            if (n == 0) return;
+
+            // Element width from the array class descriptor. This used to be
+            // an if-chain over "[B" / "[C" / "[S" / "[J" with everything else
+            // falling through to a 4-byte Slot copy — which silently
+            // corrupted the C heap for boolean[] (allocated 1 byte/element,
+            // so a copy ran 4x past the end of both arrays) and truncated
+            // double[] to half its data.
+            auto width_of = [](const HeapObject* o) -> size_t {
+                static const std::string k_empty;
+                const std::string& n2 = o->klass ? o->klass->name : k_empty;
+                if (n2.size() < 2 || n2[0] != '[') return sizeof(Slot);
+                switch (n2[1]) {
+                    case 'Z': case 'B': return 1;
+                    case 'C': case 'S': return 2;
+                    case 'J': case 'D': return 8;
+                    default:            return sizeof(Slot);  // I, F, L…, [
+                }
+            };
+            size_t w = width_of(s);
+            // Mismatched element widths would mean reading and writing
+            // different amounts — a real JVM throws ArrayStoreException here.
+            if (w != width_of(d))
+                throw JvmException{NULL_REF, "ArrayStoreException"};
+
+            // Bounds. There was no check at all before: a negative index or
+            // an over-long run memmove'd outside the heap object instead of
+            // throwing. Compare in int64_t so srcPos + length can't wrap.
+            int64_t slen = s->array_length(), dlen = d->array_length();
+            if (n < 0 || sp < 0 || dp < 0 ||
+                (int64_t)sp + n > slen || (int64_t)dp + n > dlen) {
+                throw JvmException{NULL_REF,
+                    "ArrayIndexOutOfBoundsException: arraycopy srcPos=" +
+                    std::to_string(sp) + " dstPos=" + std::to_string(dp) +
+                    " length=" + std::to_string(n) +
+                    " srcLen=" + std::to_string(slen) +
+                    " dstLen=" + std::to_string(dlen)};
             }
+
+            std::memmove(d->array_bytes() + (size_t)dp * w,
+                         s->array_bytes() + (size_t)sp * w,
+                         (size_t)n * w);
         });
 
     vm.register_noop("java/lang/System", "gc", "()V",
