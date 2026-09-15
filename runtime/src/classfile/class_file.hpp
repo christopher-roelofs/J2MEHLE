@@ -59,11 +59,34 @@ struct ExceptionTableEntry {
     uint16_t catch_type;   // 0 = catch all (finally)
 };
 
+// Resolved-type forward decls. The caches below hold pointers into the
+// ClassLoader's structures; class_def.hpp includes this header, not the
+// other way round.
+struct ClassDef;
+struct FieldDef;
+struct MethodDef;
+
+// One monomorphic inline-cache line for an invokevirtual/invokeinterface site.
+struct InlineCacheEntry {
+    uint32_t   site_pc = 0xFFFFFFFFu;  // which call site owns this line
+    ClassDef*  klass   = nullptr;      // receiver class last seen there
+    MethodDef* method  = nullptr;      // what it dispatched to
+};
+
 struct CodeAttribute {
     uint16_t max_stack;
     uint16_t max_locals;
     std::vector<uint8_t> code;
     std::vector<ExceptionTableEntry> exception_table;
+
+    // Direct-mapped inline cache for this method's virtual call sites,
+    // indexed by a fold of the call-site pc, power-of-two sized, allocated on
+    // first virtual call. Keyed per *site* rather than per CP entry on
+    // purpose: two sites calling the same interface method share a CP entry,
+    // so a CP-indexed cache alternating between two receivers misses every
+    // time, where per-site lines hit every time. site_pc makes a collision
+    // detectable, so a miss only costs a re-resolve.
+    mutable std::vector<InlineCacheEntry> vcache;
 };
 
 struct RawAttribute {
@@ -113,9 +136,6 @@ struct MethodInfo {
 // bytecode's CP index replaces the unordered_map probe the global cache
 // used to do. On a Spore title-screen profile (Pixel-7 class workload)
 // resolve_field dropped from 39% of CPU to <1% with this change.
-class ClassDef;
-struct FieldDef;
-struct MethodDef;
 
 struct ClassFile {
     uint16_t minor_version;

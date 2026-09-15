@@ -1405,13 +1405,33 @@ void VM::exec_frame(Frame& f) {
                 throw JvmException{NULL_REF, "NullPointerException"};
             auto* obj = m_heap.deref(this_ref);
             ClassDef* actual = obj ? obj->klass : klass;
-            // XOR the PC (rotated) with the method pointer so every call
-            // site gets a unique key. A left shift would discard the low
-            // bits of the pointer, which collide across MethodDefs in the
-            // same std::vector.
-            uint64_t ic_key = reinterpret_cast<uintptr_t>(f.method) ^
-                              (static_cast<uint64_t>(call_site_pc) * 0x9E3779B97F4A7C15ULL);
-            MethodDef* vmd = vi_lookup(ic_key, actual, md);
+            // Per-site monomorphic inline cache. This was an unordered_map
+            // keyed by (method, pc) — a hash lookup on every virtual call.
+            // A direct-mapped array keyed by the same thing costs two loads
+            // and two compares on a hit.
+            auto& vc = f.method->code->vcache;
+            if (__builtin_expect(vc.empty(), 0)) {
+                // One line per ~8 code bytes, clamped: enough that the handful
+                // of call sites in a typical method rarely collide, small
+                // enough not to bloat methods that barely dispatch.
+                size_t want = f.method->code->code.size() / 8;
+                size_t sz = 8;
+                while (sz < want && sz < 64) sz <<= 1;
+                vc.assign(sz, InlineCacheEntry{});
+            }
+            InlineCacheEntry& ic = vc[(call_site_pc >> 1) & (vc.size() - 1)];
+            MethodDef* vmd;
+            if (__builtin_expect(ic.site_pc == call_site_pc &&
+                                 ic.klass == actual, 1)) {
+                vmd = ic.method;
+            } else {
+                vmd = actual ? actual->resolve_virtual(md->name, md->descriptor)
+                             : md;
+                if (!vmd) vmd = md;
+                ic.site_pc = call_site_pc;
+                ic.klass   = actual;
+                ic.method  = vmd;
+            }
             do_invoke(*this, f, vmd, actual ? actual : klass, nslots);
             DISPATCH();
         }

@@ -191,25 +191,9 @@ private:
     std::unordered_map<uint64_t, FieldRef>  m_field_cache;
     std::unordered_map<uint64_t, ClassDef*> m_class_cache;
 
-    // Monomorphic inline cache for invokevirtual. Key = (cf_ptr, cp_idx).
-    // Value = (last_seen_this_klass, resolved_method). On hit, we skip the
-    // linear resolve_virtual walk.
-    struct VICacheEntry { ClassDef* klass; MethodDef* method; };
-    std::unordered_map<uint64_t, VICacheEntry> m_vi_cache;
-
-public:
-    // Accessor for the inline cache (used by interpreter hot path).
-    MethodDef* vi_lookup(uint64_t key, ClassDef* actual, MethodDef* fallback) {
-        auto it = m_vi_cache.find(key);
-        if (it != m_vi_cache.end() && it->second.klass == actual)
-            return it->second.method;
-        MethodDef* resolved = actual ? actual->resolve_virtual(
-                                         fallback->name, fallback->descriptor)
-                                     : fallback;
-        if (!resolved) resolved = fallback;
-        m_vi_cache[key] = {actual, resolved};
-        return resolved;
-    }
+    // The invokevirtual inline cache now lives on CodeAttribute::vcache,
+    // direct-mapped by call-site pc — an array index rather than the hash
+    // lookup this map required on every virtual call.
 private:
 
 public:
