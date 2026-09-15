@@ -1,3 +1,4 @@
+#include "util/vclock.hpp"
 #include "scheduler.hpp"
 #include "vm.hpp"
 
@@ -110,8 +111,7 @@ Scheduler::Scheduler() = default;
 Scheduler::~Scheduler() = default;
 
 static uint64_t now_ms() {
-    return (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
+    return vclock::steady_ms();
 }
 
 // Each thread's C stack. Big enough for deep invokevirtual recursion plus
@@ -366,6 +366,12 @@ void Scheduler::run_to_completion() {
             uint32_t delay = 10;
             if (earliest_wake != UINT64_MAX && earliest_wake > t)
                 delay = (uint32_t)std::min<uint64_t>(earliest_wake - t, 50);
+            if (vclock::enabled) {
+                // Nothing runnable: jump the virtual clock forward instead
+                // of stalling the wall clock.
+                vclock::advance(delay);
+                continue;
+            }
             SDL_Delay(delay);
             continue;
         }

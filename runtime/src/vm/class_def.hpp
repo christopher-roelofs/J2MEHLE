@@ -77,6 +77,13 @@ struct MethodDef {
     using FastPathFunc = bool(*)(VM&, Frame&, uint32_t total_slots);
     mutable FastPathFunc fast_path   = nullptr;
     mutable uint8_t      fp_resolved = 0;  // 1 once we've tried to identify
+
+    // Ahead-of-time compiled body, when this method was statically
+    // recompiled to C++. Opaque here; the AOT support layer knows the real
+    // signature. native_impl is also set (to a wrapper) so VM::invoke
+    // dispatches to it; aot_fn lets generated code call generated code
+    // directly without the vector-returning invoke path.
+    void* aot_fn = nullptr;
 };
 
 // ─── ClassDef ────────────────────────────────────────────────────────────────

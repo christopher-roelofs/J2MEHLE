@@ -69,6 +69,22 @@ public:
     // Get the underlying C++ string from a heap String object.
     std::string string_value(ObjRef ref);
 
+    // Does a Java catch clause of type `catch_class_name` (slash form)
+    // catch `e`? JvmException carries no real class hierarchy, so this is
+    // the shared best-effort heuristic used by both the interpreter's
+    // exception-table walk and AOT-compiled method bodies.
+    bool exception_matches(const JvmException& e,
+                           const std::string& catch_class_name) const;
+
+    // Run the interpreter's built-in fast-path implementation of a native
+    // (Math.max, System.currentTimeMillis, Vector.size, …) if one exists for
+    // `method`. Args are the top `total_slots` slots of `f`'s operand stack;
+    // on success they have been replaced by the result. Returns false when
+    // no fast path applies (caller falls back to invoke()). Exposed so
+    // AOT-compiled code dispatches exactly like the interpreter.
+    bool fast_native(Frame& f, MethodDef* method, ClassDef* klass,
+                     uint32_t total_slots);
+
     // ── Constant pool resolution (called by interpreter) ─────────────────────
 
     // Resolve a class reference from the current class's CP.

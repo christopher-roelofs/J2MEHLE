@@ -346,9 +346,48 @@ static uint32_t j2me_color(int rgb) {
 }
 
 static SDL_Surface* gfx_surface(ObjRef gfx_ref) {
+    auto& d = Display::instance();
     auto it = g_gfx_surf.find(gfx_ref);
-    if (it != g_gfx_surf.end()) return it->second;
-    return Display::instance().screen();  // default: main screen
+    SDL_Surface* surf = (it != g_gfx_surf.end()) ? it->second
+                                                 : d.screen_readonly();
+    // Cached Graphics surfaces (g_gfx_surf entries built when a game does
+    // Canvas.getGraphics()) point at the screen too. Mark dirty whenever
+    // we hand out the screen surface so its texture upload re-fires next
+    // flush. Read-only callers (clip queries) over-fire harmlessly.
+    if (surf && surf == d.screen_readonly()) d.mark_screen_dirty();
+    return surf;
+}
+
+static SDL_Point gfx_tx(ObjRef gfx_ref);
+
+// Exposed for AOT widescreen patches (spore/runtime/aot_support.cpp):
+// size of a loaded Image, and a scaled blit of an Image into a Graphics
+// target at (x,y)+translate with the given destination size.
+bool j2me_image_size(ObjRef img, int* w, int* h) {
+    auto it = g_images.find(img);
+    if (it == g_images.end()) return false;
+    *w = it->second->w; *h = it->second->h;
+    return true;
+}
+bool j2me_gfx_clip(ObjRef gfx, int* x, int* y, int* w, int* h) {
+    SDL_Surface* dst = gfx_surface(gfx);
+    if (!dst) return false;
+    SDL_Rect r{}; SDL_GetClipRect(dst, &r);
+    auto t = gfx_tx(gfx);
+    *x = r.x - t.x; *y = r.y - t.y; *w = r.w; *h = r.h;
+    return true;
+}
+void j2me_draw_image_scaled(ObjRef gfx, ObjRef img, int x, int y, int w, int h,
+                            bool ignore_clip) {
+    auto it = g_images.find(img);
+    if (it == g_images.end()) return;
+    SDL_Surface* dst = gfx_surface(gfx);
+    auto t = gfx_tx(gfx);
+    SDL_Rect drect{x + t.x, y + t.y, w, h};
+    SDL_Rect saved{};
+    if (ignore_clip) { SDL_GetClipRect(dst, &saved); SDL_SetClipRect(dst, nullptr); }
+    SDL_BlitScaled(it->second, nullptr, dst, &drect);
+    if (ignore_clip) SDL_SetClipRect(dst, &saved);
 }
 
 // Exposed for m3g_natives.cpp's bindTarget — when a game does
@@ -620,23 +659,31 @@ static void blit_image(SDL_Surface* dst, SDL_Surface* src,
         // pixel-by-pixel switch+bounds-check hit 7-10% of CPU on games that
         // rotate sprites every frame (Doom RPG / AoE). Each branch below is
         // a specialised tight loop whose `dr`/`dc` formulas the compiler can
-        // strength-reduce. `tmp` was FillRect'd to 0 above, so skipping the
-        // alpha-0 write just saves a store — dropping that check lets the
-        // copy become a pure sequential access pattern.
+        // strength-reduce.
+        //
+        // The historical alpha-0 skip ("if (px >> 24 == 0) continue;") was
+        // a CPU-cost wash but a vectorisation killer: data-dependent control
+        // flow stops gcc/clang from emitting SIMD stores. Dropped because
+        // it's redundant — `tmp` is FillRect'd to 0 above, so writing an
+        // alpha-0 source pixel sets `tmp` to (typically) 0x00000000, the
+        // same value it already held. The final SDL_BlitSurface with
+        // BLENDMODE_BLEND treats alpha-0 as fully transparent regardless
+        // of RGB, so dst is unaffected. Net: identical pixel output, no
+        // branch, and cases 1/2/3 (the row-stride-friendly flips) auto-
+        // vectorise on x86/ARM at -O2+.
         uint8_t*  dp = (uint8_t*)tmp->pixels;
         const int dst_pitch = tmp->pitch;
         // Each transform is a permutation of the dw×dh grid onto the sw×sh
         // grid (with dw/dh swapped for 90/270° rotations), so (dr,dc) is
         // always in-bounds — the historical `if (dc<0 || dc>=dw || …)`
         // was dead code. Dropping it and inlining the pixel store turns
-        // the inner loop into a straight load/compare/store sequence.
+        // the inner loop into a straight load/store sequence.
         #define TRANSFORM_LOOP(DR, DC)                                              \
             for (int r = 0; r < sh; ++r) {                                          \
                 const uint8_t* row = sp + r * src_pitch;                            \
                 for (int c = 0; c < sw; ++c) {                                      \
                     uint32_t px;                                                    \
                     std::memcpy(&px, row + c * 4, 4);                               \
-                    if ((px >> 24) == 0) continue;                                  \
                     std::memcpy(dp + (DR) * dst_pitch + (DC) * 4, &px, 4);          \
                 }                                                                   \
             }
@@ -1431,7 +1478,7 @@ void register_graphics_natives(VM& vm, const JarFile& jar) {
     vm.register_native("javax/microedition/lcdui/Graphics",
         "drawImage",
         "(Ljavax/microedition/lcdui/Image;III)V",
-        [](VM&, Frame&, std::span<Slot> args) {
+        [](VM& vm, Frame&, std::span<Slot> args) {
             ObjRef gfx = args[0].as_ref(), img = args[1].as_ref();
             int x = args[2].as_int(), y = args[3].as_int();
             int anchor = args[4].as_int();
@@ -1446,10 +1493,18 @@ void register_graphics_natives(VM& vm, const JarFile& jar) {
             SDL_Surface* src = it->second;
             SDL_Surface* dst = gfx_surface(gfx);
             auto t = gfx_tx(gfx);
-            if (std::getenv("J2ME_TRACE_DRAW"))
-                std::fprintf(stderr, "[draw] drawImage img=%u (%dx%d) at (%d,%d) anchor=0x%x dst=%p\n",
+            if (std::getenv("J2ME_TRACE_DRAW")) {
+                // Innermost Java frame = the caller (natives push no frame).
+                std::string from = "?";
+                auto& stk = vm.call_stack();
+                if (!stk.empty() && stk.back().method)
+                    from = (stk.back().klass ? stk.back().klass->name : "?") + "." +
+                           stk.back().method->name + stk.back().method->descriptor +
+                           "@" + std::to_string(stk.back().pc);
+                std::fprintf(stderr, "[draw] drawImage img=%u (%dx%d) at (%d,%d) anchor=0x%x dst=%p from %s\n",
                              (unsigned)img, src ? src->w : 0, src ? src->h : 0,
-                             x + t.x, y + t.y, anchor, (void*)dst);
+                             x + t.x, y + t.y, anchor, (void*)dst, from.c_str());
+            }
             // MIDP anchors: HCENTER=1, VCENTER=2, RIGHT=8, BOTTOM=32, BASELINE=64
             if (anchor & 1)  x -= src->w / 2;
             if (anchor & 8)  x -= src->w;
@@ -3976,5 +4031,41 @@ void register_graphics_natives(VM& vm, const JarFile& jar) {
                 for (ObjRef r : kv.second.layers) mark(r);
             }
             for (auto& kv : g_dg_wrap) { mark(kv.first); mark(kv.second); }
+        });
+
+    // ── GC sweep callback ────────────────────────────────────────────────────
+    // Drops native state and frees SDL resources when an ObjRef is reclaimed.
+    // Today every key above is also a root, so this callback is a no-op in
+    // steady state — but if a key is ever un-rooted (e.g. an asset map switched
+    // to weak pinning) the freed handle would otherwise be reused by a future
+    // alloc and the new object would inherit the stale entry's pixels. Erase
+    // up-front to keep that invariant local to one place.
+    vm.heap().register_sweep_callback(
+        [](ObjRef r) {
+            if (auto it = g_images.find(r); it != g_images.end()) {
+                if (it->second) SDL_FreeSurface(it->second);
+                g_images.erase(it);
+            }
+            if (auto it = g_gfx_surf.find(r); it != g_gfx_surf.end()) {
+                // Don't free — gfx surfaces are owned by their backing Image
+                // (see g_images) or by the screen, which the display owns.
+                g_gfx_surf.erase(it);
+            }
+            g_command_listeners.erase(r);
+            g_commands.erase(r);
+            g_command_info.erase(r);
+            g_colors.erase(r);
+            g_clips.erase(r);
+            g_translate.erase(r);
+            g_thread_runnable.erase(r);
+            g_font_size.erase(r);
+            g_font_style.erase(r);
+            g_font_face.erase(r);
+            g_gfx_font.erase(r);
+            g_timers.erase(r);
+            g_sprites.erase(r);
+            g_tiled.erase(r);
+            g_lms.erase(r);
+            g_dg_wrap.erase(r);
         });
 }

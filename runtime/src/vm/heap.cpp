@@ -202,6 +202,11 @@ void Heap::mark(ObjRef ref) {
 }
 
 void Heap::sweep() {
+    // Collect freed ObjRefs so we can fire native sweep callbacks AFTER
+    // the table mutations are done. Native callbacks must not call back
+    // into the heap (alloc/deref) during sweep — collecting first lets
+    // us run them with the heap in a quiescent state.
+    std::vector<ObjRef> freed;
     for (uint32_t i = 1; i < m_table.size(); ++i) {
         HeapObject* obj = m_table[i];
         if (!obj) continue;
@@ -213,7 +218,12 @@ void Heap::sweep() {
             std::free(obj);
             m_table[i] = nullptr;
             m_freelist.push_back(i);
+            freed.push_back(i);
         }
+    }
+    if (!m_sweep_callbacks.empty() && !freed.empty()) {
+        for (auto& cb : m_sweep_callbacks)
+            for (ObjRef r : freed) cb(r);
     }
 }
 

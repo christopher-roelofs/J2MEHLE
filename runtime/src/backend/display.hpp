@@ -36,8 +36,15 @@ public:
     // Open the window. Called once before the game loop.
     void open(int logical_w, int logical_h, const std::string& title = "J2ME");
 
-    // The off-screen surface the game draws into.
-    SDL_Surface* screen() { return m_screen; }
+    // The off-screen surface the game draws into. Asking for the surface
+    // marks it dirty: every caller either writes to it or is doing the kind
+    // of inspection that warrants a re-upload anyway. The cheap over-fire
+    // covers writes through cached pointers and through native helpers that
+    // forward the surface (M3G bindTarget, the magic-pink fallback, …).
+    SDL_Surface* screen() { m_screen_dirty = true; return m_screen; }
+    // Read-only access for dump/save paths that must not force an upload.
+    SDL_Surface* screen_readonly() const { return m_screen; }
+    void mark_screen_dirty() { m_screen_dirty = true; }
 
     // Present the current screen to the window; poll events.
     // Returns false if the user asked to quit.
@@ -83,6 +90,15 @@ public:
     // ── Headless / automation ────────────────────────────────────────────
     // Enable before open(). Suppresses window/renderer/event-pump and
     // replaces live SDL input with a scripted key track.
+    // Landscape presentation (desktop): the game keeps its portrait logical
+    // surface; the window is wide, the game sits centred at full height and
+    // a background fills the rest. The on-screen keypad is disabled.
+    void set_landscape(bool on) { m_landscape = on; }
+    bool landscape() const { return m_landscape; }
+    // Background image for landscape mode (scaled to cover the window).
+    // Empty = ambient: a blurred, darkened stretch of the game frame.
+    void set_background_path(const std::string& p) { m_bg_path = p; }
+
     void set_headless(bool on) { m_headless = on; }
     bool is_headless() const   { return m_headless; }
     // Cap on flush() calls before flush() returns false (0 = no cap).
@@ -109,6 +125,10 @@ private:
     SDL_Renderer* m_renderer = nullptr;
     SDL_Texture*  m_texture  = nullptr;
     SDL_Surface*  m_screen   = nullptr;
+    // Track whether m_screen was written since the last upload. Idle frames
+    // (game code didn't paint) skip the per-frame SDL_UpdateTexture cost.
+    // First flush starts dirty so the initial fill reaches the texture.
+    bool          m_screen_dirty = true;
 
     // Dedicated surface for the Below-placement overlay. In Overlay
     // placement the overlay draws directly on m_screen and these are null.
@@ -150,6 +170,12 @@ private:
     // Wayland 2× scale machines this is the *physical* ratio, not the
     // post-compositor ratio.
     double m_display_scale = 1.0;
+
+    bool         m_landscape  = false;
+    std::string  m_bg_path;
+    SDL_Texture* m_bg_texture = nullptr;
+    int          m_bg_w = 0, m_bg_h = 0;
+    bool save_window_ppm(const std::string& path) const;
     // Cached total-logical-height used during the last flush. Changes when
     // the overlay's visible strip height changes (show/hide); triggers a
     // window + renderer + mouse-range update in flush().

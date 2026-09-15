@@ -1,5 +1,6 @@
 #include "vm.hpp"
 #include "frame.hpp"
+#include "util/vclock.hpp"
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -289,7 +290,8 @@ static bool fp_currentTimeMillis(VM&, Frame& f, uint32_t) {
     // 1–4 ms granularity is fine for millisecond-resolution APIs.
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
-    f.push_long((int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+    f.push_long(vclock::current_time_millis_or(
+        (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000));
     return true;
 }
 static bool fp_math_min_ii(VM&, Frame& f, uint32_t) {
@@ -421,6 +423,11 @@ static void do_invoke(VM& vm, Frame& f,
                             std::span<const Slot>(args_ptr, total_slots));
     f.sp -= total_slots;
     for (auto& s : result) f.push(s);
+}
+
+bool VM::fast_native(Frame& f, MethodDef* method, ClassDef* klass,
+                     uint32_t total_slots) {
+    return fast_path_native(*this, f, method, klass, total_slots);
 }
 
 // ─── Main execution loop ──────────────────────────────────────────────────────
@@ -1561,60 +1568,13 @@ void VM::exec_frame(Frame& f) {
             // catch_type == 0 means "catch all" (finally)
             bool matches = (entry.catch_type == 0);
             if (!matches && cf_ptr) {
-                // Resolve the catch type class and check subtype
+                // Resolve the catch type class and check subtype. The
+                // matching heuristic lives in VM::exception_matches so the
+                // AOT-compiled path (see J2MEE's aot hook) shares it.
                 const auto& cp_entry = cf_ptr->constant_pool.at(entry.catch_type);
                 if (const auto* cls = std::get_if<CpClass>(&cp_entry)) {
                     ClassDef* catch_klass = m_loader.find_or_stub(cf_ptr->utf8(cls->name_index));
-                    // JvmException has no real class hierarchy in our VM; match
-                    // java/lang/Exception and java/lang/Throwable to all JvmExceptions,
-                    // and also match if catch_klass name equals the exception message
-                    // (best-effort for now — NullPointerException etc.)
-                    const std::string& cn = catch_klass->name;
-                    matches = (cn == "java/lang/Exception"   ||
-                               cn == "java/lang/RuntimeException" ||
-                               cn == "java/lang/Throwable"   ||
-                               cn == "java/lang/Error"       ||
-                               cn == "java/lang/Object");
-                    // Also accept if the catch class name ends with the exception kind
-                    if (!matches && !e.message.empty()) {
-                        std::string simple = cn;
-                        auto slash = simple.rfind('/');
-                        if (slash != std::string::npos) simple = simple.substr(slash + 1);
-                        matches = (simple == e.message);
-                    }
-                    // Hard-coded subtype relations: our synthetic JvmExceptions
-                    // don't carry a real class hierarchy, so map common
-                    // subclass relationships by hand. EOFException/FileNotFound
-                    // etc. all extend IOException.
-                    if (!matches && cn == "java/io/IOException") {
-                        matches = (e.message == "EOFException" ||
-                                   e.message == "FileNotFoundException" ||
-                                   e.message == "UTFDataFormatException" ||
-                                   e.message == "InterruptedIOException" ||
-                                   e.message == "IOException");
-                    }
-                    if (!matches && cn == "java/lang/RuntimeException") {
-                        matches = (e.message == "NullPointerException" ||
-                                   e.message == "ArrayIndexOutOfBoundsException" ||
-                                   e.message == "IndexOutOfBoundsException" ||
-                                   e.message == "ArithmeticException" ||
-                                   e.message == "ClassCastException" ||
-                                   e.message == "NumberFormatException" ||
-                                   e.message == "IllegalArgumentException" ||
-                                   e.message == "IllegalStateException");
-                    }
-                    if (!matches && cn == "java/lang/IndexOutOfBoundsException") {
-                        matches = (e.message == "ArrayIndexOutOfBoundsException" ||
-                                   e.message == "StringIndexOutOfBoundsException" ||
-                                   e.message == "IndexOutOfBoundsException");
-                    }
-                    if (!matches && cn == "javax/microedition/rms/RecordStoreException") {
-                        matches = (e.message == "RecordStoreNotFoundException" ||
-                                   e.message == "RecordStoreNotOpenException" ||
-                                   e.message == "RecordStoreFullException" ||
-                                   e.message == "InvalidRecordIDException" ||
-                                   e.message == "RecordStoreException");
-                    }
+                    matches = exception_matches(e, catch_klass->name);
                 }
             }
             if (!matches) continue;

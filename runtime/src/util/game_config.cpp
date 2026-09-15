@@ -38,6 +38,8 @@ GameConfig GameConfig::load(const std::string& jar_stem) {
                                             cfg.transparent_color_key);
         cfg.phone_type    = j.value("phone_type",    cfg.phone_type);
         cfg.softkey_swap  = j.value("softkey_swap",  cfg.softkey_swap);
+        cfg.landscape     = j.value("landscape",     cfg.landscape);
+        cfg.background    = j.value("background",    cfg.background);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[config] %s: %s (using defaults)\n",
                      path.c_str(), e.what());
@@ -56,6 +58,8 @@ bool GameConfig::save(const std::string& jar_stem) const {
     j["transparent_color_key"] = transparent_color_key;
     j["phone_type"]            = phone_type;
     j["softkey_swap"]          = softkey_swap;
+    j["landscape"]             = landscape;
+    j["background"]            = background;
     std::ofstream f(path);
     if (!f) return false;
     f << j.dump(2) << "\n";

@@ -9,6 +9,7 @@
 #include "util/jar.hpp"
 #include "util/game_config.hpp"
 #include "vm/vm.hpp"
+#include "util/vclock.hpp"
 #include "vm/stub_registry.hpp"
 #include "midp/natives.hpp"
 #include "backend/display.hpp"
@@ -26,6 +27,12 @@ extern "C" int j2me_android_bootstrap(const char* version_tag,
 
 // Declared in interpreter.cpp — set true to trace every opcode
 extern bool g_trace;
+
+// Ahead-of-time hook. A statically recompiled game (bytecode translated to
+// C++ and linked into this binary) overrides this weak symbol to install
+// its generated method bodies as native_impl on the matching MethodDefs.
+// The plain interpreter build leaves it as a no-op.
+__attribute__((weak)) void j2me_aot_install(VM&) {}
 
 // Defined in graphics_natives.cpp — override before register_graphics_natives
 extern int g_screen_w, g_screen_h;
@@ -69,6 +76,10 @@ void print_usage(const char* argv0) {
         "  --resolution WxH     Override screen resolution (e.g. 240x320).\n"
         "                       Wins over config.json. Same effect as the\n"
         "                       positional [WxH] form, just clearer.\n"
+        "  --landscape          Wide window: game centred at full height with\n"
+        "                       a background behind it; keypad overlay off.\n"
+        "  --background PATH    Image behind the game in --landscape mode\n"
+        "                       (default: ambient stretch of the game frame).\n"
         "  --auto-res           Try to detect target screen resolution from\n"
         "                       manifest hints + PNG-mode dimensions. Off by\n"
         "                       default — heuristic, sometimes wrong; pass\n"
@@ -201,6 +212,10 @@ std::vector<ScriptedKey> build_key_script(const std::string& list) {
 
 int main(int argc, char* argv[]) {
     g_trace = (std::getenv("J2ME_TRACE") != nullptr);
+    if (const char* vc = std::getenv("J2ME_VCLOCK"); vc && *vc == '1') {
+        vclock::enabled = true;
+        std::cerr << "[vclock] deterministic virtual clock enabled\n";
+    }
     extern uint64_t g_heartbeat_insns;
     if (const char* e = std::getenv("J2ME_HEARTBEAT")) {
         g_heartbeat_insns = (uint64_t)std::strtoull(e, nullptr, 10);
@@ -255,6 +270,8 @@ int main(int argc, char* argv[]) {
     std::string keys_arg;
     std::string bios_path;
     std::string resolution_flag;  // from --resolution; supersedes positional WxH
+    bool        landscape_flag = false;
+    std::string background_flag;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -275,6 +292,8 @@ int main(int argc, char* argv[]) {
         else if (a == "--bios")     bios_path  = need("--bios");
         else if (a == "--resolution" || a == "--res") resolution_flag = need(a.c_str());
         else if (a == "--auto-res") { extern bool g_auto_res; g_auto_res = true; }
+        else if (a == "--landscape") landscape_flag = true;
+        else if (a == "--background") background_flag = need("--background");
         else if (a == "--help" || a == "-h") { print_usage(argv[0]); return 0; }
         else if (!a.empty() && a[0] == '-') {
             std::cerr << "unknown option: " << a << "\n";
@@ -333,6 +352,22 @@ int main(int argc, char* argv[]) {
             cfg.transparent_color_key);
     Display::instance().overlay().prefer_layout_by_name(cfg.keypad_layout);
     Display::instance().overlay().prefer_visible(cfg.keypad_visible);
+    // Landscape presentation: CLI wins over config.json. A relative
+    // background path resolves against the config's own directory.
+    {
+        bool landscape = landscape_flag || cfg.landscape;
+        std::string bg = !background_flag.empty() ? background_flag : cfg.background;
+        if (!bg.empty() && !fs::path(bg).is_absolute()) {
+            std::string cfg_path = GameConfig::path_for(jar_stem);
+            if (!cfg_path.empty())
+                bg = (fs::path(cfg_path).parent_path() / bg).string();
+        }
+        Display::instance().set_landscape(landscape);
+        Display::instance().set_background_path(bg);
+        if (landscape && !quiet)
+            std::cerr << "[display] landscape mode"
+                      << (bg.empty() ? " (ambient background)" : ", background " + bg) << "\n";
+    }
     // Per-game transparent-colour-key override read by graphics_natives's
     // PNG fallback (load_png_arg). Default 0xFF00FF (magic pink). -1 = off.
     extern int g_transparent_color_key;
@@ -367,9 +402,10 @@ int main(int argc, char* argv[]) {
         Display::instance().set_max_ticks(max_ticks);
         Display::instance().set_max_run_ms(max_run_ms);
         Display::instance().set_tick_ms(tick_ms);
-        if (!keys_arg.empty())
-            Display::instance().set_key_script(build_key_script(keys_arg));
     }
+    // Scripted keys work in both headless and windowed runs.
+    if (!keys_arg.empty())
+        Display::instance().set_key_script(build_key_script(keys_arg));
 
     auto dump_ppm = [&]() {
         if (ppm_path.empty()) return;
@@ -407,6 +443,7 @@ int main(int argc, char* argv[]) {
         VM& vm = *vm_up;
 
         register_natives(vm, jar);
+        j2me_aot_install(vm);
         register_graphics_natives(vm, jar);
         register_m3g_natives(vm, jar);
         register_lcdui_natives(vm);

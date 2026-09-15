@@ -57,6 +57,12 @@ struct GameConfig {
     // -6 button delivers -7 instead and vice versa.
     bool softkey_swap = false;
 
+    // Landscape presentation (see Display::set_landscape). `background` is
+    // an image path, absolute or relative to this config's directory;
+    // empty = ambient stretch of the game frame.
+    bool landscape = false;
+    std::string background = "";
+
     // Resolve the config file path for a given JAR stem. Does not
     // create the file. Returns "" if $HOME isn't set.
     static std::string path_for(const std::string& jar_stem);

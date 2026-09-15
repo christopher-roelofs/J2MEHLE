@@ -25,7 +25,6 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT EMSCRIPTEN)
 endif()
 
 set(SOURCES
-    src/main.cpp
     src/classfile/class_reader.cpp
     src/classfile/class_file.cpp
     src/vm/vm.cpp
@@ -107,12 +106,16 @@ else()
     endif()
 endif()
 
-add_executable(j2me ${SOURCES})
-target_include_directories(j2me PRIVATE src third_party/json)
+# Everything except main() lives in j2me_core so an AOT-recompiled game can
+# link the same VM + natives + backend and supply its own generated code.
+add_library(j2me_core STATIC ${SOURCES})
+target_include_directories(j2me_core PUBLIC src third_party/json)
+add_executable(j2me src/main.cpp)
+target_link_libraries(j2me PRIVATE j2me_core)
 
 if(EMSCRIPTEN)
-    target_link_libraries(j2me PRIVATE sonivox_eas)
-    target_link_options(j2me PRIVATE ${EM_SDL_FLAGS})
+    target_link_libraries(j2me_core PUBLIC sonivox_eas)
+    target_link_options(j2me_core PUBLIC ${EM_SDL_FLAGS})
 
     # --- Asset preloading ------------------------------------------------
     # All paths resolve inside MEMFS at runtime. We ship:
@@ -195,25 +198,25 @@ if(EMSCRIPTEN)
     set_target_properties(j2me PROPERTIES SUFFIX ".html")
 else()
     if(SDL2_image_FOUND)
-        target_link_libraries(j2me PRIVATE ZLIB::ZLIB SDL2::SDL2 SDL2_image::SDL2_image)
+        target_link_libraries(j2me_core PUBLIC ZLIB::ZLIB SDL2::SDL2 SDL2_image::SDL2_image)
     else()
-        target_include_directories(j2me PRIVATE ${SDL2_IMAGE_INCLUDE_DIRS})
-        target_link_libraries(j2me PRIVATE ZLIB::ZLIB SDL2::SDL2 ${SDL2_IMAGE_LIBRARIES})
+        target_include_directories(j2me_core PUBLIC ${SDL2_IMAGE_INCLUDE_DIRS})
+        target_link_libraries(j2me_core PUBLIC ZLIB::ZLIB SDL2::SDL2 ${SDL2_IMAGE_LIBRARIES})
     endif()
 
     if(SDL2_ttf_FOUND)
-        target_link_libraries(j2me PRIVATE SDL2_ttf::SDL2_ttf)
+        target_link_libraries(j2me_core PUBLIC SDL2_ttf::SDL2_ttf)
     else()
-        target_include_directories(j2me PRIVATE ${SDL2_TTF_INCLUDE_DIRS})
-        target_link_libraries(j2me PRIVATE ${SDL2_TTF_LIBRARIES})
+        target_include_directories(j2me_core PUBLIC ${SDL2_TTF_INCLUDE_DIRS})
+        target_link_libraries(j2me_core PUBLIC ${SDL2_TTF_LIBRARIES})
     endif()
 
     if(SDL2_mixer_FOUND)
-        target_link_libraries(j2me PRIVATE SDL2_mixer::SDL2_mixer)
+        target_link_libraries(j2me_core PUBLIC SDL2_mixer::SDL2_mixer)
     else()
-        target_include_directories(j2me PRIVATE ${SDL2_MIXER_INCLUDE_DIRS})
-        target_link_libraries(j2me PRIVATE ${SDL2_MIXER_LIBRARIES})
+        target_include_directories(j2me_core PUBLIC ${SDL2_MIXER_INCLUDE_DIRS})
+        target_link_libraries(j2me_core PUBLIC ${SDL2_MIXER_LIBRARIES})
     endif()
 
-    target_link_libraries(j2me PRIVATE sonivox_eas m3g)
+    target_link_libraries(j2me_core PUBLIC sonivox_eas m3g)
 endif()

@@ -71,6 +71,17 @@ public:
         m_root_sources.push_back(std::move(c));
     }
 
+    // Sweep callbacks fire after each GC sweep, once per freed ObjRef.
+    // Native modules that key state by ObjRef (g_string_buffers, g_images,
+    // …) register one of these so their entries are dropped before the
+    // handle slot can be recycled by a subsequent alloc — otherwise a
+    // freshly allocated object reusing the slot would see stale native
+    // state through the leftover map entry.
+    using FreedFn = std::function<void(ObjRef)>;
+    void register_sweep_callback(FreedFn cb) {
+        m_sweep_callbacks.push_back(std::move(cb));
+    }
+
     // Run a GC cycle using all registered root sources.
     void gc();
 
@@ -123,4 +134,5 @@ private:
     bool     m_gc_in_progress = false;
 
     std::vector<RootCollector> m_root_sources;
+    std::vector<FreedFn>       m_sweep_callbacks;
 };

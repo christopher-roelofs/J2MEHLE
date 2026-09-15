@@ -81,6 +81,58 @@ void VM::initialize_class(ClassDef* klass) {
     invoke(clinit, klass, std::span<const Slot>{});
 }
 
+// ─── Exception matching ───────────────────────────────────────────────────────
+
+bool VM::exception_matches(const JvmException& e,
+                           const std::string& cn) const {
+    // Match java/lang/Exception and java/lang/Throwable to all JvmExceptions,
+    // and also match if the catch class's simple name equals the exception
+    // message (best-effort — NullPointerException etc.).
+    bool matches = (cn == "java/lang/Exception"   ||
+                    cn == "java/lang/RuntimeException" ||
+                    cn == "java/lang/Throwable"   ||
+                    cn == "java/lang/Error"       ||
+                    cn == "java/lang/Object");
+    if (!matches && !e.message.empty()) {
+        std::string simple = cn;
+        auto slash = simple.rfind('/');
+        if (slash != std::string::npos) simple = simple.substr(slash + 1);
+        matches = (simple == e.message);
+    }
+    // Hard-coded subtype relations: our synthetic JvmExceptions don't carry
+    // a real class hierarchy, so map common subclass relationships by hand.
+    if (!matches && cn == "java/io/IOException") {
+        matches = (e.message == "EOFException" ||
+                   e.message == "FileNotFoundException" ||
+                   e.message == "UTFDataFormatException" ||
+                   e.message == "InterruptedIOException" ||
+                   e.message == "IOException");
+    }
+    if (!matches && cn == "java/lang/RuntimeException") {
+        matches = (e.message == "NullPointerException" ||
+                   e.message == "ArrayIndexOutOfBoundsException" ||
+                   e.message == "IndexOutOfBoundsException" ||
+                   e.message == "ArithmeticException" ||
+                   e.message == "ClassCastException" ||
+                   e.message == "NumberFormatException" ||
+                   e.message == "IllegalArgumentException" ||
+                   e.message == "IllegalStateException");
+    }
+    if (!matches && cn == "java/lang/IndexOutOfBoundsException") {
+        matches = (e.message == "ArrayIndexOutOfBoundsException" ||
+                   e.message == "StringIndexOutOfBoundsException" ||
+                   e.message == "IndexOutOfBoundsException");
+    }
+    if (!matches && cn == "javax/microedition/rms/RecordStoreException") {
+        matches = (e.message == "RecordStoreNotFoundException" ||
+                   e.message == "RecordStoreNotOpenException" ||
+                   e.message == "RecordStoreFullException" ||
+                   e.message == "InvalidRecordIDException" ||
+                   e.message == "RecordStoreException");
+    }
+    return matches;
+}
+
 // ─── Object creation ──────────────────────────────────────────────────────────
 
 // Allocate a java.lang.OutOfMemoryError instance and wrap in a JvmException

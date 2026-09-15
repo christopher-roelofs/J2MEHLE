@@ -1612,4 +1612,16 @@ void register_m3g_natives(VM& vm, const JarFile& jar) {
         for (auto& kv : g_m3g_handles) mark(kv.first);
         for (auto& kv : g_transforms)  mark(kv.first);
     });
+
+    // ── GC sweep callback ────────────────────────────────────────────────────
+    // Drop the C++/M3G handle entry when the Java wrapper object is freed.
+    // Note: g_m3g_handles values are opaque uintptr_t handles into the M3G
+    // engine; we don't release them here (no per-handle destructor in this
+    // project's M3G integration today). Once a handle release path exists,
+    // call it before erasing.
+    vm.heap().register_sweep_callback(
+        [](ObjRef r) {
+            g_m3g_handles.erase(r);
+            g_transforms.erase(r);
+        });
 }

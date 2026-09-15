@@ -1,3 +1,4 @@
+#include "util/vclock.hpp"
 #include "natives.hpp"
 #include "vm/vm.hpp"
 #include "vm/heap.hpp"
@@ -2512,7 +2513,8 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
         [](VM&, Frame& f, std::span<Slot>) {
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
-            f.push_long(int64_t(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000);
+            f.push_long(vclock::current_time_millis_or(
+                int64_t(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000));
         });
 
     vm.register_native("java/lang/System", "arraycopy",
@@ -3167,7 +3169,10 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
     // ── java.util.Random ──────────────────────────────────────────────────────
 
     vm.register_fallback("java/util/Random", "<init>", "()V",
-        [](VM&, Frame&, std::span<Slot>) { srand(static_cast<unsigned>(time(nullptr))); });
+        [](VM&, Frame&, std::span<Slot>) {
+            srand(vclock::enabled ? static_cast<unsigned>(vclock::now)
+                                  : static_cast<unsigned>(time(nullptr)));
+        });
     vm.register_fallback("java/util/Random", "<init>", "(J)V",
         [](VM&, Frame&, std::span<Slot> args) {
             // args[0]=this, args[1]=lo word of seed, args[2]=hi word of seed
@@ -5359,5 +5364,24 @@ vm.register_native("java/lang/String", "valueOf", "([C)Ljava/lang/String;",
             for (ObjRef r : kv.second) mark(r);
         }
         for (auto& kv : g_command_listeners) { mark(kv.first); mark(kv.second); }
+    });
+
+    // ── GC sweep callback ────────────────────────────────────────────────────
+    // Drop native state for any ObjRef the heap has just freed. Runs on every
+    // sweep cycle. Today most keys above are also roots (so an entry can only
+    // be dropped if it was un-rooted by something else); the callback exists
+    // so map invariants can't drift if pinning is later relaxed.
+    vm.heap().register_sweep_callback([](ObjRef r) {
+        g_alerts.erase(r);
+        g_streams.erase(r);
+        g_string_buffers.erase(r);
+        g_integers.erase(r);
+        g_hashtables.erase(r);
+        g_vectors.erase(r);
+        g_command_listeners.erase(r);
+        g_player_listeners.erase(r);
+        g_nokia_sound_listeners.erase(r);
+        g_lists.erase(r);
+        g_recordstore_names.erase(r);
     });
 }

@@ -834,4 +834,23 @@ void register_lcdui_natives(VM& vm) {
             for (auto& kv : g_gauges)      { mark(kv.first); }
             for (auto& kv : g_date_fields) { mark(kv.first); }
         });
+
+    // ── GC sweep callback ────────────────────────────────────────────────────
+    // Drop native-side LCDUI state when the Java object is reclaimed. Today
+    // every key above is also a root so this is a no-op in steady state, but
+    // it protects against handle-recycling if pinning is later relaxed.
+    vm.heap().register_sweep_callback(
+        [](ObjRef r) {
+            g_items.erase(r);
+            g_string_text.erase(r);
+            g_string_appearance.erase(r);
+            g_image_item_image.erase(r);
+            g_image_item_alt_text.erase(r);
+            g_spacer_size.erase(r);
+            g_forms.erase(r);
+            g_text_entries.erase(r);
+            g_choices.erase(r);
+            g_gauges.erase(r);
+            g_date_fields.erase(r);
+        });
 }

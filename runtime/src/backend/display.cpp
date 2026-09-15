@@ -1,3 +1,5 @@
+#include <SDL_image.h>
+#include "util/vclock.hpp"
 #include "display.hpp"
 #include <stdexcept>
 #include <cstdio>
@@ -129,6 +131,7 @@ void Display::open(int w, int h, const std::string& title) {
     // explicitly. The "show on launch" preference from config.json is
     // already applied by configure() via prefer_visible(); calling
     // set_visible(true) here would stomp it.
+    if (m_landscape) overlay_enabled = false;   // desktop keyboard/gamepad only
     if (!overlay_enabled) m_overlay.set_visible(false);
     const int overlay_strip = m_overlay.strip_height();
     const int total_h       = h + overlay_strip;
@@ -187,6 +190,11 @@ void Display::open(int w, int h, const std::string& title) {
         if (scale < 1.0) scale = 1.0;
         win_w = (int)(w * scale);
         win_h = (int)(total_h * scale);
+        if (m_landscape) {
+            // Wide window: game fits the height, 16:9 by default.
+            win_h = std::max(h, max_h);
+            win_w = std::min(max_w, (int)(win_h * 16.0 / 9.0));
+        }
     }
 #endif
     // SDL_WINDOW_OPENGL: M3G needs a GLES1 context to render 3D. Without the
@@ -200,6 +208,18 @@ void Display::open(int w, int h, const std::string& title) {
         win_w, win_h,
         SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
         SDL_WINDOW_OPENGL);
+    if (!m_window) {
+        // No GL on this video driver (e.g. SDL_VIDEODRIVER=dummy). Retry
+        // without the flag: 2D games are unaffected, only M3G loses its
+        // context.
+        std::fprintf(stderr, "[display] SDL_CreateWindow with OpenGL failed (%s); retrying without\n",
+                     SDL_GetError());
+        m_window = SDL_CreateWindow(
+            title.c_str(),
+            SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+            win_w, win_h,
+            SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+    }
     if (!m_window)
         throw std::runtime_error(std::string("SDL_CreateWindow: ") + SDL_GetError());
 
@@ -261,6 +281,19 @@ void Display::open(int w, int h, const std::string& title) {
     // Don't blend texture alpha — the screen surface is the final composited image
     SDL_SetTextureBlendMode(m_texture, SDL_BLENDMODE_NONE);
 
+    if (m_landscape && !m_bg_path.empty()) {
+        SDL_Surface* bg = IMG_Load(m_bg_path.c_str());
+        if (!bg) {
+            std::fprintf(stderr, "[display] background %s: %s (using ambient)\n",
+                         m_bg_path.c_str(), IMG_GetError());
+        } else {
+            m_bg_texture = SDL_CreateTextureFromSurface(m_renderer, bg);
+            m_bg_w = bg->w; m_bg_h = bg->h;
+            SDL_FreeSurface(bg);
+            if (m_bg_texture) SDL_SetTextureScaleMode(m_bg_texture, SDL_ScaleModeLinear);
+        }
+    }
+
     // Below-placement overlay gets its own surface + streaming texture so
     // the game frame and keypad can be re-rendered independently (the keypad
     // layout doesn't change frame-to-frame). Overlay-placement reuses the
@@ -292,6 +325,7 @@ bool Display::flush() {
         // Advance scripted input / tick counter, then check budgets.
         headless_advance();
         ++m_tick_count;
+        vclock::advance(m_tick_ms ? m_tick_ms : 16);
         if (m_max_ticks && m_tick_count >= m_max_ticks) return false;
         if (m_max_run_ms) {
             uint64_t now_ms = (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -327,7 +361,7 @@ bool Display::flush() {
     // up" against the game. Skipped on Android / Emscripten where the window
     // is platform-fixed.
 #if !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
-    if (combined_h != m_cached_total_h && m_cached_total_h > 0) {
+    if (!m_landscape && combined_h != m_cached_total_h && m_cached_total_h > 0) {
         double scale = (double)win_h / (double)m_cached_total_h;
         int new_h = (int)(combined_h * scale);
         int new_w = (int)(m_logical_w * scale);
@@ -374,6 +408,14 @@ bool Display::flush() {
         content_w,
         kp_h_px            // 0 when hidden — RenderCopy with a zero-h rect is a no-op
     };
+    // Landscape: game centred at full window height, no keypad.
+    if (m_landscape) {
+        double ls = (double)win_h / m_logical_h;
+        if (m_logical_w * ls > win_w) ls = (double)win_w / m_logical_w;
+        int gw = (int)(m_logical_w * ls), gh = (int)(m_logical_h * ls);
+        game_dst = SDL_Rect{ (win_w - gw) / 2, (win_h - gh) / 2, gw, gh };
+        kp_dst   = SDL_Rect{ 0, 0, 0, 0 };
+    }
 
     // Releases that were deferred last frame (because their press was
     // still in m_pending_keys when keyup arrived) are promoted now so the
@@ -383,6 +425,10 @@ bool Display::flush() {
         for (int code : m_deferred_releases) m_pending_releases.push_back(code);
         m_deferred_releases.clear();
     }
+
+    // Scripted keys (--keys) also drive a windowed run — handy for
+    // capturing gameplay layouts with J2ME_DUMP_WINDOW.
+    if (!m_key_script.empty()) { ++m_tick_count; headless_advance(); }
 
     // Poll events
     SDL_Event ev;
@@ -407,6 +453,9 @@ bool Display::flush() {
                 SDL_TEXTUREACCESS_STREAMING,
                 m_logical_w, m_logical_h);
             if (m_texture) SDL_SetTextureBlendMode(m_texture, SDL_BLENDMODE_NONE);
+            // Fresh textures start blank; force a re-upload of the current
+            // screen content next flush so we don't blit a black frame.
+            m_screen_dirty = true;
             continue;
         }
         if (ev.type == SDL_KEYDOWN) {
@@ -569,10 +618,37 @@ bool Display::flush() {
             fprintf(stderr, "===== FLUSH #%d =====\n", frame_n - 1);
     }
 
-    // Game frame → texture.
-    SDL_UpdateTexture(m_texture, nullptr, m_screen->pixels, m_screen->pitch);
+    // Game frame → texture. Skip the upload when nothing painted into
+    // m_screen since the last flush — saves a full surface upload per
+    // idle-menu vsync. screen() sets m_screen_dirty when handed out, so
+    // the only way to reach here clean is "no native asked for the buffer".
+    if (m_screen_dirty) {
+        SDL_UpdateTexture(m_texture, nullptr, m_screen->pixels, m_screen->pitch);
+        m_screen_dirty = false;
+    }
 
     SDL_RenderClear(m_renderer);
+
+    if (m_landscape) {
+        if (m_bg_texture) {
+            // Scale to cover the window, centre-cropped.
+            double cs = std::max((double)win_w / m_bg_w, (double)win_h / m_bg_h);
+            int bw = (int)(m_bg_w * cs), bh = (int)(m_bg_h * cs);
+            SDL_Rect bg_dst{ (win_w - bw) / 2, (win_h - bh) / 2, bw, bh };
+            SDL_RenderCopy(m_renderer, m_bg_texture, nullptr, &bg_dst);
+        } else {
+            // Ambient: the game frame itself, stretched with linear
+            // filtering into a soft wash and darkened.
+            SDL_Rect full{ 0, 0, win_w, win_h };
+            SDL_SetTextureScaleMode(m_texture, SDL_ScaleModeLinear);
+            SDL_RenderCopy(m_renderer, m_texture, nullptr, &full);
+            SDL_SetTextureScaleMode(m_texture, SDL_ScaleModeNearest);
+            SDL_SetRenderDrawBlendMode(m_renderer, SDL_BLENDMODE_BLEND);
+            SDL_SetRenderDrawColor(m_renderer, 0, 0, 0, 180);
+            SDL_RenderFillRect(m_renderer, &full);
+            SDL_SetRenderDrawColor(m_renderer, 0, 0, 0, 255);
+        }
+    }
 
     // Blit the game into its window-pixel rect (computed at the top of
     // flush()). SDL stretches the game texture to fill the rect preserving
@@ -619,6 +695,20 @@ bool Display::flush() {
 
     SDL_RenderPresent(m_renderer);
 
+    // Test hook: J2ME_DUMP_WINDOW=<path.ppm> captures the composed window
+    // (background + game) at flush #J2ME_DUMP_WINDOW_TICK (default 240)
+    // and then quits. Works with SDL_VIDEODRIVER=dummy.
+    if (const char* wp = std::getenv("J2ME_DUMP_WINDOW")) {
+        static int flushes = 0;
+        int at = 240;
+        if (const char* t = std::getenv("J2ME_DUMP_WINDOW_TICK")) at = std::atoi(t);
+        if (++flushes >= at) {
+            save_window_ppm(wp);
+            std::fprintf(stderr, "[display] wrote window capture %s\n", wp);
+            return false;
+        }
+    }
+
 #ifdef __ANDROID__
     // Spore freeze workaround: on Android Pixel 7 / Mali, eglSwapBuffers can
     // start returning EGL_BAD_SURFACE mid-game without SDL ever firing a
@@ -656,6 +746,7 @@ bool Display::flush() {
                         SDL_TEXTUREACCESS_STREAMING,
                         m_logical_w, m_logical_h);
                     if (m_texture) SDL_SetTextureBlendMode(m_texture, SDL_BLENDMODE_NONE);
+                    m_screen_dirty = true;
                 }
             }
         } else {
@@ -923,4 +1014,22 @@ Display::~Display() {
     if (m_window)   SDL_DestroyWindow(m_window);
     // In headless mode we never called SDL_Init, so skip SDL_Quit.
     if (!m_headless) SDL_Quit();
+}
+
+bool Display::save_window_ppm(const std::string& path) const {
+    if (!m_renderer) return false;
+    int w = 0, h = 0;
+    SDL_GetRendererOutputSize(m_renderer, &w, &h);
+    std::vector<uint8_t> px((size_t)w * h * 3);
+    if (SDL_RenderReadPixels(m_renderer, nullptr, SDL_PIXELFORMAT_RGB24,
+                             px.data(), w * 3) != 0) {
+        std::fprintf(stderr, "[display] RenderReadPixels: %s\n", SDL_GetError());
+        return false;
+    }
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    std::fprintf(f, "P6\n%d %d\n255\n", w, h);
+    std::fwrite(px.data(), 1, px.size(), f);
+    std::fclose(f);
+    return true;
 }
